@@ -1,5 +1,5 @@
 from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from http.client import HTTPConnection, HTTPMessage
 from pathlib import Path
 from socket import SHUT_WR, create_connection, socket
@@ -7,7 +7,7 @@ from threading import Event, Thread, current_thread
 
 import pytest
 
-from faultbox.engine import AssignedResponse, ScenarioEngine
+from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
 from faultbox.scenario import load_scenario
 from faultbox.server import HOST, RequestBodyPreview, create_server
 from faultbox.server import handler as http_handler
@@ -17,10 +17,12 @@ from faultbox.server import listener as http_listener
 DELAY_SCENARIO = Path(__file__).resolve().parents[1] / "examples" / "delay.toml"
 
 
-@contextmanager
-def _running_server(scenario_path: Path) -> Iterator[int]:
-    engine = ScenarioEngine(load_scenario(scenario_path))
+def _running_server(scenario_path: Path) -> AbstractContextManager[int]:
+    return _serve_engine(ScenarioEngine(load_scenario(scenario_path)))
 
+
+@contextmanager
+def _serve_engine(engine: ScenarioEngine) -> Iterator[int]:
     with create_server(0, engine) as server:
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
@@ -178,6 +180,43 @@ def test_other_requests_finish_while_first_step_is_delayed(
                 assert (response.status, response.read()) == (200, b"Delayed response")
 
     assert intervals == [2.0, 1.0]
+
+
+def test_reset_preserves_in_flight_response_and_loaded_body(
+    readme_scenario_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payment_file = readme_scenario_path.parent / "responses" / "payment.json"
+    original_body = payment_file.read_bytes()
+    engine = ScenarioEngine(load_scenario(readme_scenario_path))
+    request = RequestContext("POST", "/payments")
+    send_response = http_handler._ScenarioHandler._send_scenario_response
+    restarted: AssignedResponse | None = None
+
+    def reset_before_send(handler: http_handler._ScenarioHandler, response: AssignedResponse) -> None:
+        nonlocal restarted
+        payment_file.write_bytes(b'{"status":"changed"}')
+        engine.reset()
+        restarted = engine.next_response(request)
+        send_response(handler, response)
+
+    monkeypatch.setattr(http_handler._ScenarioHandler, "_send_scenario_response", reset_before_send)
+    for _ in range(2):
+        engine.next_response(request)
+
+    with _serve_engine(engine) as port:
+        status, _, body = _request(port, "POST", "/payments")
+
+    assert (status, body) == (200, original_body)
+    assert restarted is not None
+    assert restarted.assignment_number == 1
+
+    continued = engine.next_response(request)
+    file_response = engine.next_response(request)
+
+    assert continued is not None
+    assert continued.assignment_number == 2
+    assert file_response is not None
+    assert file_response.body.encode("utf-8") == original_body
 
 
 def test_timed_out_client_does_not_undo_assignment(
