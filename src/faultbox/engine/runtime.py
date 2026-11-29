@@ -1,4 +1,4 @@
-"""Assign scenario responses to requests without performing I/O."""
+"""Назначение ответов сценария без ввода и вывода."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ class _RouteState:
 
 
 class ScenarioEngine:
-    """Keep independent response sequences per route and test case.
+    """Отдельные последовательности ответов для маршрутов и групп тестов.
 
-    The loaded scenario is treated as read-only while the engine is in use.
+    Загруженный сценарий используется только для чтения.
     """
 
     def __init__(self, scenario: Scenario) -> None:
@@ -33,7 +33,7 @@ class ScenarioEngine:
             self._routes_by_method_and_path.setdefault(key, []).append(route)
 
     def next_response(self, request: RequestContext) -> AssignedResponse | None:
-        """Assign the next step atomically, or return None if no route matches."""
+        """Атомарно назначить шаг или вернуть None, если маршрут не найден."""
         headers = {name.lower(): value for name, value in request.headers.items()}
         route = self._select_route(request, headers)
 
@@ -49,6 +49,7 @@ class ScenarioEngine:
                 state = _RouteState(self._generate_numbered_responses(route.steps))
                 self._states[state_key] = state
 
+            # Другой поток не должен вклиниться между выбором шага и ростом счётчика.
             step_number, step = next(state.responses)
             state.assignment_count += 1
             assignment_number = state.assignment_count
@@ -87,7 +88,7 @@ class ScenarioEngine:
     def _generate_numbered_responses(
         steps: list[ResponseStep],
     ) -> Iterator[tuple[int, ResponseStep]]:
-        """Yield one-based step numbers with their steps, repeating the last forever."""
+        """Выдавать шаги с номерами от 1 и бессрочно повторять последний."""
         for step_number, step in enumerate(steps, start=1):
             for _ in range(step.repeat):
                 yield step_number, step

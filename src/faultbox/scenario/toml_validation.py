@@ -1,4 +1,4 @@
-"""Check fields and types in values returned by tomllib."""
+"""Проверка полей и типов после разбора TOML."""
 
 
 def expect_array(value: object, field: str) -> list[object]:
@@ -28,7 +28,7 @@ def expect_only_known_fields(
     if field_name.isidentifier():
         field_path = f"{field}.{field_name}" if field else field_name
     else:
-        # Quoting keeps dots and control characters inside a single key.
+        # Кавычки отделяют ключ целиком, даже если в нём есть точки.
         field_path = f"{field}[{field_name!r}]"
 
     raise ValueError(f"{field_path}: unknown field")
@@ -55,7 +55,7 @@ def expect_optional_string(value: object, field: str) -> str | None:
 
 
 def expect_integer(value: object, field: str) -> int:
-    # bool is a subclass of int in Python, but a separate type in TOML.
+    # В Python bool наследует int, а в TOML это отдельный тип.
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError(f"{field}: expected an integer")
 

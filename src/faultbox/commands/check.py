@@ -1,15 +1,15 @@
-"""Validate a scenario from the command line."""
+"""Команда проверки сценария."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-from faultbox.scenario.loader import ScenarioError, load_scenario
+from faultbox.scenario import ScenarioError, load_scenario
 
 
 def check_scenario(path: Path) -> int:
-    """Validate a scenario and report its result to the terminal."""
+    """Проверить сценарий и вывести результат в терминал."""
     try:
         load_scenario(path)
     except ScenarioError as error:

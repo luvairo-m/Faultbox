@@ -1,4 +1,4 @@
-"""Validate scenario models independently of their input format."""
+"""Проверка моделей сценария независимо от формата ввода."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ _RouteVariantKey = tuple[HttpMethod, str, frozenset[tuple[str, str]], frozenset[
 
 
 def validate_scenario(scenario: Scenario) -> None:
-    """Check rules for typed scenario data and report the first violation."""
+    """Проверить сценарий и сообщить о первом нарушении."""
     if not scenario.routes:
         raise ValueError("routes: expected a non-empty array")
 
@@ -28,6 +28,7 @@ def validate_scenario(scenario: Scenario) -> None:
         if route.id in seen_route_ids:
             raise ValueError(f"{field}.id: duplicate route id {route.id!r}")
 
+        # Порядок условий не влияет на совпадение маршрута.
         variant_key = (
             route.method,
             route.path,
@@ -109,7 +110,7 @@ def _validate_header(name: str, value: str, field: str) -> None:
 
 
 def _validate_step(step: ResponseStep, field: str) -> None:
-    # Steps created directly in Python bypass TOML field checks.
+    # Шаги, созданные напрямую в Python, минуют проверку полей TOML.
     for field_name, field_value in (
         ("status", step.status),
         ("delay_ms", step.delay_ms),
@@ -134,6 +135,6 @@ def _validate_step(step: ResponseStep, field: str) -> None:
 
 
 def validate_response_body(status: int, body: str | None, field: str) -> None:
-    """Check the body rule for a response with a validated status."""
+    """Проверить допустимость тела для указанного статуса."""
     if status in _NO_BODY_STATUSES and body:
         raise ValueError(f"{field}: status {status} requires an empty body")

@@ -1,4 +1,4 @@
-"""Read and validate a TOML scenario before it is used by the server."""
+"""Чтение и проверка сценариев TOML."""
 
 from __future__ import annotations
 
@@ -29,15 +29,16 @@ from faultbox.scenario.validation import validate_scenario
 
 
 class ScenarioError(Exception):
-    """A scenario could not be read or did not pass validation."""
+    """Ошибка чтения или проверки сценария."""
 
 
 def load_scenario(path: str | Path) -> Scenario:
-    """Read and validate a scenario, including its response body files."""
+    """Загрузить и проверить сценарий вместе с файлами ответов."""
     scenario_path = Path(path)
 
     try:
         scenario = _read_scenario(scenario_path)
+        # Правила для тела ответа проверяют и содержимое body_file.
         validate_scenario(scenario)
     except ValueError as error:
         raise ScenarioError(f"{scenario_path}: {error}") from error
@@ -79,7 +80,7 @@ def _read_toml(path: Path) -> dict[str, object]:
     except RecursionError as error:
         raise ScenarioError(f"{path}: invalid TOML: nesting is too deep") from error
     except ValueError as error:
-        # TOMLDecodeError and errors converting oversized integers are ValueErrors.
+        # Сюда попадают ошибки TOML и преобразования слишком больших целых чисел.
         raise ScenarioError(f"{path}: invalid TOML: {error}") from error
 
 
@@ -169,11 +170,11 @@ def _read_response_body(scenario_directory: Path, filename: str, field: str) -> 
     response_path = scenario_directory / path
 
     try:
-        # Opening a device or a named pipe could block scenario loading.
+        # Открытие устройства или канала может заблокировать загрузку.
         if not stat.S_ISREG(response_path.stat().st_mode):
             raise ValueError("expected a regular file")
 
-        # Decode bytes directly to preserve the file's original line endings.
+        # Чтение байтов сохраняет исходные переводы строк.
         return response_path.read_bytes().decode("utf-8")
     except UnicodeDecodeError as error:
         raise ValueError(f"{field}: {filename!r} must be UTF-8") from error

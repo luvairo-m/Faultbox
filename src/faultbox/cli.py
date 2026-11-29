@@ -1,4 +1,4 @@
-"""Command-line entry point for Faultbox."""
+"""Точка входа командной строки Faultbox."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from faultbox.commands.run import run_scenario
 
 
 def main() -> int:
-    """Parse arguments and dispatch the selected command."""
+    """Разобрать аргументы и запустить выбранную команду."""
     parser = _build_parser()
     arguments = parser.parse_args()
 

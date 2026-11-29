@@ -1,4 +1,4 @@
-"""Request and response types for the scenario engine."""
+"""Модели запросов и ответов для движка сценариев."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class RequestContext:
-    """Request data for route matching and test isolation.
+    """Данные запроса для выбора маршрута и группы теста.
 
-    The caller passes the exact path separately from the decoded query parameters.
+    Точный путь передаётся отдельно от разобранных параметров запроса.
     """
 
     method: str

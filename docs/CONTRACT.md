@@ -18,14 +18,13 @@
 Словари связывают имена заголовков и параметров с их значениями. После загрузки
 модели и их коллекции используются только для чтения.
 
-`ScenarioEngine` из `faultbox.engine.runtime` принимает `RequestContext` и
-возвращает `AssignedResponse` для выбранного маршрута. Оба типа определены
-в `faultbox.engine.models`.
+`ScenarioEngine` принимает `RequestContext` и возвращает `AssignedResponse`
+для выбранного маршрута. Все три имени импортируются из `faultbox.engine`.
 
 В пакете `faultbox.scenario` модуль `toml_validation` проверяет допустимые
 поля и типы значений TOML. Модуль `validation` проверяет собранный
 `Scenario` и указывает место нарушения. Загрузчик добавляет путь к файлу
-при создании `ScenarioError` из `faultbox.scenario.loader`.
+при создании `ScenarioError` из `faultbox.scenario`.
 
 ### Тело ответа
 
