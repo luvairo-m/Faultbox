@@ -1,1 +1,1 @@
-"""Faultbox package for simulating external HTTP APIs."""
+"""Пакет для имитации внешних HTTP API."""

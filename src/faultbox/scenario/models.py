@@ -1,4 +1,4 @@
-"""Configuration models for a Faultbox scenario."""
+"""Модели конфигурации сценария Faultbox."""
 
 from dataclasses import dataclass, field
 from typing import Literal

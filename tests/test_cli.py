@@ -1,4 +1,5 @@
 import os
+import signal
 import socket
 import subprocess
 import sysconfig
@@ -159,8 +160,11 @@ def test_run_serves_scenario_and_closes_on_interrupt(
     scenario_path = tmp_path / "scenario.toml"
     scenario_path.write_text(RUN_SCENARIO + "delay_ms = 1\n", encoding="utf-8")
     listeners: list[socket.socket] = []
+    interrupt_deferred = False
+    previous_sigint = signal.getsignal(signal.SIGINT)
 
     def serve_until_interrupted(server: HTTPServer) -> None:
+        nonlocal interrupt_deferred
         listeners.append(server.socket)
         assert server.server_address == ("127.0.0.1", server.server_port)
         server.timeout = 2
@@ -180,10 +184,15 @@ def test_run_serves_scenario_and_closes_on_interrupt(
 
                 request.result(timeout=2)
 
-        raise KeyboardInterrupt
+        signal.raise_signal(signal.SIGINT)
+        interrupt_deferred = True
+        server.service_actions()
+        pytest.fail("server ignored SIGINT")
 
     monkeypatch.setattr(HTTPServer, "serve_forever", serve_until_interrupted)
 
     assert run_scenario(scenario_path, port=0) == 0
+    assert interrupt_deferred
+    assert signal.getsignal(signal.SIGINT) == previous_sigint
     assert listeners[0].fileno() == -1
     assert capsys.readouterr().out.startswith("Listening on http://127.0.0.1:")

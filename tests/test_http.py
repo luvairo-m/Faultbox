@@ -3,11 +3,12 @@ from contextlib import closing, contextmanager
 from http.client import HTTPConnection, HTTPMessage
 from pathlib import Path
 from socket import SHUT_WR, create_connection, socket
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 
 import pytest
 
 from faultbox import server as http_server
+from faultbox.engine.models import AssignedResponse, RequestContext
 from faultbox.engine.runtime import ScenarioEngine
 from faultbox.scenario.loader import load_scenario
 from faultbox.server import HOST, create_server
@@ -175,28 +176,103 @@ def test_other_requests_finish_while_first_step_is_delayed(
     assert intervals == [2.0, 1.0]
 
 
-def test_client_times_out_and_server_close_interrupts_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_timed_out_client_does_not_undo_assignment(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     wait_started = Event()
+    client_closed = Event()
+    write_started = Event()
+    failed_writes: list[Thread] = []
+    assignment_numbers: list[int] = []
+
+    class ControlledWait(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            wait_started.set()
+            assert client_closed.wait(timeout=2)
+            return False
+
+    next_response = ScenarioEngine.next_response
+
+    def record_assignment(engine: ScenarioEngine, request: RequestContext) -> AssignedResponse | None:
+        response = next_response(engine, request)
+        assert response is not None
+        assignment_numbers.append(response.assignment_number)
+        return response
+
+    end_headers = http_server._ScenarioHandler.end_headers
+
+    def fail_first_write(handler: http_server._ScenarioHandler) -> None:
+        # TCP не всегда сообщает о разрыве при первой записи.
+        if not failed_writes:
+            failed_writes.append(current_thread())
+            write_started.set()
+            raise BrokenPipeError("client disconnected")
+
+        end_headers(handler)
+
+    monkeypatch.setattr(http_server, "Event", ControlledWait)
+    monkeypatch.setattr(ScenarioEngine, "next_response", record_assignment)
+    monkeypatch.setattr(http_server._ScenarioHandler, "end_headers", fail_first_write)
+
+    with _running_server(DELAY_SCENARIO) as port:
+        try:
+            with create_connection((HOST, port), timeout=2) as client:
+                client.sendall(b"GET /slow HTTP/1.0\r\n\r\n")
+                assert wait_started.wait(timeout=2)
+                client.settimeout(0.1)
+
+                with pytest.raises(TimeoutError):
+                    client.recv(1)
+        finally:
+            client_closed.set()
+
+        assert write_started.wait(timeout=2)
+        failed_writes[0].join(timeout=2)
+        assert not failed_writes[0].is_alive()
+        status, _, body = _request(port, "GET", "/slow")
+
+    assert (status, body) == (200, b"Next response")
+    assert assignment_numbers == [1, 2]
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_server_close_interrupts_delay_and_joins_active_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wait_started = Event()
+    idle_connected = Event()
+    workers: list[Thread] = []
 
     class ObservedWait(Event):
         def wait(self, timeout: float | None = None) -> bool:
             wait_started.set()
             return super().wait(timeout)
 
-    monkeypatch.setattr(http_server, "Event", ObservedWait)
+    setup = http_server._ScenarioHandler.setup
 
-    with socket() as client:
+    def record_worker(handler: http_server._ScenarioHandler) -> None:
+        setup(handler)
+        workers.append(current_thread())
+        if len(workers) == 2:
+            idle_connected.set()
+
+    monkeypatch.setattr(http_server, "Event", ObservedWait)
+    monkeypatch.setattr(http_server._ScenarioHandler, "setup", record_worker)
+
+    with socket() as client, socket() as idle:
         with _running_server(DELAY_SCENARIO) as port:
             client.connect((HOST, port))
             client.sendall(b"GET /slow HTTP/1.0\r\n\r\n")
             assert wait_started.wait(timeout=2)
 
-            client.settimeout(0.1)
-            with pytest.raises(TimeoutError):
-                client.recv(1)
+            idle.connect((HOST, port))
+            assert idle_connected.wait(timeout=2)
 
+        assert all(not worker.is_alive() for worker in workers)
         client.settimeout(2)
+        idle.settimeout(2)
         assert client.recv(1) == b""
+        assert idle.recv(1) == b""
 
 
 def test_exact_path_and_blank_query_with_utf8_response(tmp_path: Path) -> None:
@@ -440,7 +516,7 @@ def test_incomplete_body_does_not_consume_a_step(
 ) -> None:
     monkeypatch.setattr(http_server._ScenarioHandler, "timeout", 0.1)
     if failure == "deadline":
-        # Even with incoming data, the next iteration must respect the total deadline.
+        # Общий тайм-аут действует, даже если данные продолжают поступать.
         read_times = iter([0.0, 0.0, 1.0])
         monkeypatch.setattr(http_server, "monotonic", lambda: next(read_times, 1.0))
 

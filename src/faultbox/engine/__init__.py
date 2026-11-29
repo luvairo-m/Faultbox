@@ -1,1 +1,1 @@
-"""Scenario execution and request and response types."""
+"""Выполнение сценариев и модели запросов и ответов."""

@@ -1,10 +1,12 @@
-"""Validate a scenario and run the local HTTP server."""
+"""Команда запуска локального HTTP-сервера."""
 
 from __future__ import annotations
 
 import errno
+import signal
 import sys
 from pathlib import Path
+from threading import current_thread, main_thread
 
 from faultbox.engine.runtime import ScenarioEngine
 from faultbox.scenario.loader import ScenarioError, load_scenario
@@ -12,7 +14,7 @@ from faultbox.server import HOST, create_server
 
 
 def run_scenario(path: Path, port: int) -> int:
-    """Validate the scenario, then serve until interrupted."""
+    """Проверить сценарий и запустить сервер до остановки."""
     try:
         scenario = load_scenario(path)
     except ScenarioError as error:
@@ -30,11 +32,19 @@ def _serve_locally(port: int, engine: ScenarioEngine) -> int:
         print(f"faultbox: cannot listen on {HOST}:{port}: {detail}", file=sys.stderr)
         return 1
 
+    previous_sigint = None
     try:
         with server:
+            if current_thread() is main_thread():
+                previous_sigint = signal.signal(signal.SIGINT, server.request_interrupt)
+
             print(f"Listening on http://{HOST}:{server.server_port}", flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        # Повторный Ctrl+C не должен прервать закрытие сервера.
+        if previous_sigint is not None:
+            signal.signal(signal.SIGINT, previous_sigint)
 
     return 0

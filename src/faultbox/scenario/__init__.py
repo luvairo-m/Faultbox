@@ -1,1 +1,1 @@
-"""Scenario models, loading, and validation."""
+"""Модели сценариев, их загрузка и проверка."""
