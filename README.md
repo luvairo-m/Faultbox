@@ -135,9 +135,9 @@ body = "Unsupported role or missing X-Client header"
 
 ### Состояние маршрутов
 
-`ScenarioEngine` из `faultbox.engine.runtime` принимает загруженный `Scenario`
-из `faultbox.scenario.models`. Типы `RequestContext` и `AssignedResponse`
-находятся в `faultbox.engine.models`.
+Из `faultbox.engine` импортируются `ScenarioEngine`, `RequestContext` и
+`AssignedResponse`. Движок принимает загруженный `Scenario` из
+`faultbox.scenario.models`.
 
 При первом обращении к маршруту в группе теста движок создаёт для этой пары
 генератор. Генератор хранит позицию между вызовами и выдаёт шаг по мере
@@ -215,12 +215,12 @@ TOML, номер назначения в этой паре, статус, заг
 
 При проверке дублей вариантов регистр имён заголовков и порядок записей в таблицах условий не важны. Отсутствующие и пустые таблицы условий равнозначны.
 
-`faultbox.scenario.loader.load_scenario(path)` разбирает TOML, загружает файлы
+`faultbox.scenario.load_scenario(path)` разбирает TOML, загружает файлы
 ответов и проверяет собранный `Scenario`, включая тела ответов. Загрузчик
 возвращает маршруты в порядке TOML. В готовом шаге `body` содержит текст
 ответа, а `body_file` хранит исходный относительный путь, если он был указан.
 
-`faultbox.scenario.loader.ScenarioError` указывает файл и место ошибки конфигурации.
+`faultbox.scenario.ScenarioError` указывает файл и место ошибки конфигурации.
 Номера маршрутов и шагов начинаются с 1.
 
 ```text

@@ -9,7 +9,7 @@ from socket import SHUT_RDWR, socket
 from threading import TIMEOUT_MAX, Event, Lock
 from types import FrameType
 
-from faultbox.engine.runtime import ScenarioEngine
+from faultbox.engine import ScenarioEngine
 from faultbox.server.handler import _ScenarioHandler
 
 

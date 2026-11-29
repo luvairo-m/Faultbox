@@ -8,9 +8,8 @@ from urllib.parse import parse_qs
 
 import pytest
 
-from faultbox.engine.models import AssignedResponse, RequestContext
-from faultbox.engine.runtime import ScenarioEngine
-from faultbox.scenario.loader import load_scenario
+from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
+from faultbox.scenario import load_scenario
 from faultbox.scenario.models import ResponseStep, Route, RouteMatch, Scenario
 
 

@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 from threading import current_thread, main_thread
 
-from faultbox.engine.runtime import ScenarioEngine
-from faultbox.scenario.loader import ScenarioError, load_scenario
+from faultbox.engine import ScenarioEngine
+from faultbox.scenario import ScenarioError, load_scenario
 from faultbox.server import HOST, create_server
 
 

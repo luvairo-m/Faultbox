@@ -8,7 +8,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
-from faultbox.engine.models import AssignedResponse, RequestContext
+from faultbox.engine import AssignedResponse, RequestContext
 from faultbox.server.models import RequestBodyPreview
 
 

@@ -7,13 +7,11 @@ from threading import Event, Thread, current_thread
 
 import pytest
 
-from faultbox.engine.models import AssignedResponse, RequestContext
-from faultbox.engine.runtime import ScenarioEngine
-from faultbox.scenario.loader import load_scenario
-from faultbox.server import HOST, create_server
+from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
+from faultbox.scenario import load_scenario
+from faultbox.server import HOST, RequestBodyPreview, create_server
 from faultbox.server import handler as http_handler
 from faultbox.server import listener as http_listener
-from faultbox.server.models import RequestBodyPreview
 
 
 DELAY_SCENARIO = Path(__file__).resolve().parents[1] / "examples" / "delay.toml"
