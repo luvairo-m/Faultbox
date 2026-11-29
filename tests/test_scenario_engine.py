@@ -124,6 +124,51 @@ def test_blank_test_case_id_uses_the_same_group_as_missing_header(blank_id: str)
     assert (second.assignment_number, second.status) == (2, 200)
 
 
+@pytest.mark.parametrize(
+    ("test_case_id", "reset_groups"),
+    [(None, {"A", "B", "", "default"}), ("\tA ", {"A"}), ("", {""})],
+    ids=["all", "named", "unnamed"],
+)
+def test_reset_restarts_selected_groups_for_every_route(
+    test_case_id: str | None, reset_groups: set[str]
+) -> None:
+    steps = [ResponseStep(503), ResponseStep(200)]
+    scenario = Scenario(
+        routes=[Route("read", "GET", "/items", steps), Route("write", "POST", "/items", steps)]
+    )
+    engine = ScenarioEngine(scenario)
+    requests = [
+        (group, RequestContext(method, "/items", {"X-Test-Case-ID": group} if group else {}))
+        for group in ("A", "B", "", "default")
+        for method in ("GET", "POST")
+    ]
+
+    for _, request in requests:
+        engine.next_response(request)
+
+    engine.reset(test_case_id)
+
+    for group, request in requests:
+        response = engine.next_response(request)
+
+        assert response is not None
+        expected = (1, 1, 503) if group in reset_groups else (2, 2, 200)
+        assert (response.step_number, response.assignment_number, response.status) == expected
+
+
+def test_reset_logs_each_operation(caplog: pytest.LogCaptureFixture) -> None:
+    engine = ScenarioEngine(Scenario(routes=[]))
+
+    with caplog.at_level("INFO", logger="faultbox.engine.runtime"):
+        engine.reset("A")
+        engine.reset()
+
+    assert caplog.messages == [
+        "reset scope=test_case test_case_id='A'",
+        "reset scope=all test_case_id=None",
+    ]
+
+
 def test_unknown_request_does_not_consume_a_step() -> None:
     scenario = Scenario(
         routes=[

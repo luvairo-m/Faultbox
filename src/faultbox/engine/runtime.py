@@ -1,14 +1,18 @@
-"""Назначение ответов сценария без ввода и вывода."""
+"""Назначение ответов и управление состоянием сценария."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import repeat
+from logging import getLogger
 from threading import Lock
 
 from faultbox.engine.models import AssignedResponse, RequestContext
 from faultbox.scenario.models import ResponseStep, Route, Scenario
+
+
+logger = getLogger(__name__)
 
 
 @dataclass
@@ -25,7 +29,7 @@ class ScenarioEngine:
 
     def __init__(self, scenario: Scenario) -> None:
         self._routes_by_method_and_path: dict[tuple[str, str], list[Route]] = {}
-        self._states: dict[tuple[str, str | None], _RouteState] = {}
+        self._states_by_test_case: dict[str | None, dict[str, _RouteState]] = {}
         self._state_lock = Lock()
 
         for route in scenario.routes:
@@ -41,13 +45,13 @@ class ScenarioEngine:
             return None
 
         test_case_id = headers.get("x-test-case-id", "").strip(" \t") or None
-        state_key = (route.id, test_case_id)
 
         with self._state_lock:
-            state = self._states.get(state_key)
+            route_states = self._states_by_test_case.setdefault(test_case_id, {})
+            state = route_states.get(route.id)
             if state is None:
                 state = _RouteState(self._generate_numbered_responses(route.steps))
-                self._states[state_key] = state
+                route_states[route.id] = state
 
             # Другой поток не должен вклиниться между выбором шага и ростом счётчика.
             step_number, step = next(state.responses)
@@ -66,6 +70,19 @@ class ScenarioEngine:
             body=body,
             delay_ms=step.delay_ms,
         )
+
+    def reset(self, test_case_id: str | None = None) -> None:
+        """Атомарно сбросить состояние всех групп или одной группы теста."""
+        with self._state_lock:
+            if test_case_id is None:
+                scope = "all"
+                self._states_by_test_case.clear()
+            else:
+                scope = "test_case"
+                test_case_id = test_case_id.strip(" \t") or None
+                self._states_by_test_case.pop(test_case_id, None)
+
+        logger.info("reset scope=%s test_case_id=%r", scope, test_case_id)
 
     def _select_route(self, request: RequestContext, headers: dict[str, str]) -> Route | None:
         candidates = self._routes_by_method_and_path.get((request.method, request.path))
