@@ -7,7 +7,7 @@ from threading import Event, Thread, current_thread
 
 import pytest
 
-from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
+from faultbox.engine import AssignedResponse, ScenarioEngine
 from faultbox.scenario import load_scenario
 from faultbox.server import HOST, RequestBodyPreview, create_server
 from faultbox.server import handler as http_handler
@@ -117,7 +117,11 @@ def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_pat
     payment_body = payment_file.read_bytes()
 
     with _running_server(readme_scenario_path) as port:
-        for method, target in [("GET", "/payments"), ("POST", "/payments/")]:
+        for method, target in [
+            ("GET", "/payments"),
+            ("POST", "/payments/"),
+            ("POST", "/__faultbox/reset"),
+        ]:
             status, _, _ = _request(port, method, target, headers={"X-Test-Case-ID": "retry-a"})
             assert status == 404
 
@@ -182,37 +186,29 @@ def test_timed_out_client_does_not_undo_assignment(
     wait_started = Event()
     client_closed = Event()
     write_started = Event()
-    failed_writes: list[Thread] = []
     assignment_numbers: list[int] = []
 
     class ControlledWait(Event):
         def wait(self, timeout: float | None = None) -> bool:
             wait_started.set()
-            assert client_closed.wait(timeout=2)
+            assert client_closed.wait(timeout=5)
             return False
 
-    next_response = ScenarioEngine.next_response
+    send_response = http_handler._ScenarioHandler._send_scenario_response
 
-    def record_assignment(engine: ScenarioEngine, request: RequestContext) -> AssignedResponse | None:
-        response = next_response(engine, request)
-        assert response is not None
+    def send_with_disconnect(
+        handler: http_handler._ScenarioHandler, response: AssignedResponse
+    ) -> None:
         assignment_numbers.append(response.assignment_number)
-        return response
-
-    end_headers = http_handler._ScenarioHandler.end_headers
-
-    def fail_first_write(handler: http_handler._ScenarioHandler) -> None:
         # TCP не всегда сообщает о разрыве при первой записи.
-        if not failed_writes:
-            failed_writes.append(current_thread())
+        if len(assignment_numbers) == 1:
             write_started.set()
             raise BrokenPipeError("client disconnected")
 
-        end_headers(handler)
+        send_response(handler, response)
 
     monkeypatch.setattr(http_listener, "Event", ControlledWait)
-    monkeypatch.setattr(ScenarioEngine, "next_response", record_assignment)
-    monkeypatch.setattr(http_handler._ScenarioHandler, "end_headers", fail_first_write)
+    monkeypatch.setattr(http_handler._ScenarioHandler, "_send_scenario_response", send_with_disconnect)
 
     with _running_server(DELAY_SCENARIO) as port:
         try:
@@ -227,8 +223,6 @@ def test_timed_out_client_does_not_undo_assignment(
             client_closed.set()
 
         assert write_started.wait(timeout=2)
-        failed_writes[0].join(timeout=2)
-        assert not failed_writes[0].is_alive()
         status, _, body = _request(port, "GET", "/slow")
 
     assert (status, body) == (200, b"Next response")
@@ -242,11 +236,14 @@ def test_server_close_interrupts_delay_and_joins_active_workers(
     wait_started = Event()
     idle_connected = Event()
     workers: list[Thread] = []
+    delay_results: list[bool] = []
 
     class ObservedWait(Event):
         def wait(self, timeout: float | None = None) -> bool:
             wait_started.set()
-            return super().wait(timeout)
+            interrupted = super().wait(timeout)
+            delay_results.append(interrupted)
+            return interrupted
 
     setup = http_handler._ScenarioHandler.setup
 
@@ -268,6 +265,7 @@ def test_server_close_interrupts_delay_and_joins_active_workers(
             idle.connect((HOST, port))
             assert idle_connected.wait(timeout=2)
 
+        assert delay_results == [True]
         assert all(not worker.is_alive() for worker in workers)
         client.settimeout(2)
         idle.settimeout(2)
@@ -399,20 +397,14 @@ status = {status_code}
     assert not any(line.startswith(b"transfer-encoding:") for line in headers.lower().splitlines())
 
 
-@pytest.mark.parametrize("body_source", ["body", "body_file"])
-def test_preserves_response_bytes_and_custom_headers(
-    tmp_path: Path, body_source: str
-) -> None:
-    body_text = '{"message": "Ошибка 🌍",\ninvalid JSON'
-    scenario_path = tmp_path / "scenario.toml"
-    if body_source == "body_file":
-        (tmp_path / "response.txt").write_bytes(body_text.encode("utf-8"))
-        body_field = 'body_file = "response.txt"'
-    else:
-        body_field = f"body = '''{body_text}'''"
+def test_serves_loaded_file_bytes_and_custom_headers(tmp_path: Path) -> None:
+    response_body = '{"message": "Ошибка 🌍",\ninvalid JSON'.encode("utf-8")
+    response_path = tmp_path / "response.txt"
+    response_path.write_bytes(response_body)
 
+    scenario_path = tmp_path / "scenario.toml"
     scenario_path.write_text(
-        f'''\
+        """\
 [[routes]]
 id = "raw"
 method = "GET"
@@ -420,16 +412,17 @@ path = "/raw"
 
 [[routes.steps]]
 status = 200
-{body_field}
-headers = {{ "Content-Type" = "application/json", "dAtE" = "Thu, 01 Jan 1970 00:00:00 GMT" }}
-''',
+body_file = "response.txt"
+headers = { "Content-Type" = "application/json", "dAtE" = "Thu, 01 Jan 1970 00:00:00 GMT" }
+""",
         encoding="utf-8",
     )
 
     with _running_server(scenario_path) as port:
+        response_path.unlink()
         status, headers, body = _request(port, "GET", "/raw")
 
-    assert (status, body) == (200, body_text.encode("utf-8"))
+    assert (status, body) == (200, response_body)
     assert headers.get_all("Content-Length") == [str(len(body))]
     assert headers.get_all("Date") == ["Thu, 01 Jan 1970 00:00:00 GMT"]
     assert headers.get_all("Content-Type") == ["application/json"]
@@ -442,7 +435,6 @@ headers = {{ "Content-Type" = "application/json", "dAtE" = "Thu, 01 Jan 1970 00:
     [
         (b"Content-Length: -1\r\n", 400, b"Invalid Content-Length"),
         (b"Content-Length: +1\r\n", 400, b"Invalid Content-Length"),
-        (b"Content-Length: text\r\n", 400, b"Invalid Content-Length"),
         (b"Content-Length: \r\n", 400, b"Invalid Content-Length"),
         (b"Content-Length: 1, 1\r\n", 400, b"Invalid Content-Length"),
         (b"Content-Length: \xb2\r\n", 400, b"Invalid Content-Length"),

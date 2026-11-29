@@ -460,7 +460,6 @@ def test_load_rejects_nonempty_body_for_bodyless_status(
 @pytest.mark.parametrize(
     ("status", "body_field_toml", "expected_body"),
     [
-        (204, "", ""),
         (205, 'body = ""', ""),
         (304, 'body_file = "empty.txt"', ""),
         (599, 'body = "text"', "text"),

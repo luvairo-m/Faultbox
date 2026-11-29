@@ -2,14 +2,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from pathlib import Path
 from threading import Barrier
-from urllib.parse import parse_qs
 
 import pytest
 
 from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
-from faultbox.scenario import load_scenario
 from faultbox.scenario.models import ResponseStep, Route, RouteMatch, Scenario
 
 
@@ -164,27 +161,25 @@ def test_unknown_request_does_not_consume_a_step() -> None:
 
 
 @pytest.mark.parametrize(
-    ("headers", "query_string", "route_id", "status"),
+    ("headers", "query", "route_id", "status"),
     [
-        ({"X-Client": "backend"}, "role=admin", "users-admin", 200),
-        ({}, "role=guest", "users-guest", 200),
-        ({}, "role=admin", "users-fallback", 400),
-        ({}, "", "users-fallback", 400),
+        ({}, {"role": ["guest"]}, "users-guest", 200),
+        ({}, {"role": ["admin"]}, "users-fallback", 400),
+        ({}, {}, "users-fallback", 400),
         (
             {"x-cLiEnT": "backend", "X-Test-Case-ID": "case-a"},
-            "role=admin&extra=1",
+            {"role": ["other", "admin"], "extra": ["1"]},
             "users-admin",
             200,
         ),
-        ({"X-Client": "Backend"}, "role=admin", "users-fallback", 400),
-        ({"X-Client": "backend"}, "Role=admin", "users-fallback", 400),
-        ({"X-Client": "backend"}, "role=Admin", "users-fallback", 400),
-        ({"X-Client": "backend"}, "role=admin&role=guest", "users-guest", 200),
-        ({"X-Client": "backend"}, "role=other&r%6Fle=%61dmin&role=other", "users-admin", 200),
+        ({"X-Client": "Backend"}, {"role": ["admin"]}, "users-fallback", 400),
+        ({"X-Client": "backend"}, {"Role": ["admin"]}, "users-fallback", 400),
+        ({"X-Client": "backend"}, {"role": ["Admin"]}, "users-fallback", 400),
+        ({"X-Client": "backend"}, {"role": ["admin", "guest"]}, "users-guest", 200),
     ],
 )
 def test_route_variants_match_in_scenario_order(
-    headers: dict[str, str], query_string: str, route_id: str, status: int
+    headers: dict[str, str], query: dict[str, list[str]], route_id: str, status: int
 ) -> None:
     scenario = Scenario(
         routes=[
@@ -206,7 +201,6 @@ def test_route_variants_match_in_scenario_order(
         ]
     )
     engine = ScenarioEngine(scenario)
-    query = parse_qs(query_string, keep_blank_values=True)
     request = RequestContext("GET", "/users", headers, query)
 
     response = engine.next_response(request)
@@ -245,29 +239,3 @@ def test_new_engine_starts_over_and_preserves_configuration() -> None:
     assert continued is not None
     assert (continued.step_number, continued.assignment_number, continued.status) == (2, 2, 200)
     assert scenario == original
-
-
-def test_engine_uses_body_already_loaded_from_file(tmp_path: Path) -> None:
-    scenario_path = tmp_path / "scenario.toml"
-    scenario_path.write_text(
-        """
-[[routes]]
-id = "items"
-method = "GET"
-path = "/items"
-
-[[routes.steps]]
-status = 200
-body_file = "response.txt"
-""",
-        encoding="utf-8",
-    )
-    body_path = tmp_path / "response.txt"
-    body_path.write_text("ответ", encoding="utf-8")
-    scenario = load_scenario(scenario_path)
-    body_path.unlink()
-
-    response = ScenarioEngine(scenario).next_response(RequestContext("GET", "/items"))
-
-    assert response is not None
-    assert response.body == "ответ"

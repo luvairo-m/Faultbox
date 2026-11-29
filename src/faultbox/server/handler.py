@@ -29,7 +29,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             super().handle()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # Разрыв соединения не отменяет назначение шага.
-            self.close_connection = True
+            return
 
     def _handle_scenario_request(self) -> None:
         self.request_body_preview = RequestBodyPreview(b"", False)
@@ -107,6 +107,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             return value
 
     def _request_body_length(self) -> int | None:
+        # У запроса без версии HTTP заголовки могут быть обычным словарём.
         lengths = [value for name, value in self.headers.items() if name.lower() == "content-length"]
 
         if "Transfer-Encoding" in self.headers:
@@ -140,14 +141,16 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         # Убираем ведущие нули перед проверкой числа цифр для int().
         value = value.lstrip("0") or "0"
 
-        if len(value) > len(str(MAX_REQUEST_BODY_BYTES)) or int(value) > MAX_REQUEST_BODY_BYTES:
-            self.send_error(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
-            )
-            return None
+        if len(value) <= len(str(MAX_REQUEST_BODY_BYTES)):
+            length = int(value)
+            if length <= MAX_REQUEST_BODY_BYTES:
+                return length
 
-        return int(value)
+        self.send_error(
+            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
+        )
+        return None
 
     def _read_request_body(self, length: int) -> RequestBodyPreview:
         preview = bytearray()

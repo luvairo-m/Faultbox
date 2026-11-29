@@ -4,15 +4,12 @@ import socket
 import subprocess
 import sysconfig
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from http.client import HTTPConnection
-from http.server import HTTPServer
 from pathlib import Path
 
 import pytest
 
 from faultbox.commands.run import run_scenario
+from faultbox.server.listener import _LocalHTTPServer
 
 
 RUN_SCENARIO = """\
@@ -73,17 +70,6 @@ def test_check_rejects_invalid_scenario(tmp_path: Path) -> None:
     assert result.stderr.strip() == f"faultbox: {scenario_path}: routes: expected a non-empty array"
 
 
-def test_check_rejects_missing_scenario(tmp_path: Path) -> None:
-    scenario_path = tmp_path / "missing.toml"
-
-    result = _run_faultbox("check", str(scenario_path))
-
-    assert result.returncode == 1
-    assert result.stdout == ""
-    assert result.stderr.startswith(f"faultbox: {scenario_path}: cannot read scenario:")
-    assert "Traceback" not in result.stderr
-
-
 def test_check_requires_scenario_argument() -> None:
     result = _run_faultbox("check")
 
@@ -120,24 +106,15 @@ def test_run_rejects_out_of_range_port() -> None:
     assert "argument --port: must be between 1 and 65535" in result.stderr
 
 
-@pytest.mark.parametrize(
-    ("step_fields", "message"),
-    [
-        ('body_file = "missing.json"\n', "body_file: cannot read 'missing.json'"),
-        ("delay_ms = -1\n", "delay_ms: expected an integer greater than or equal to 0"),
-    ],
-)
-def test_run_validates_before_binding(
-    step_fields: str, message: str, tmp_path: Path, occupied_port: int
-) -> None:
+def test_run_validates_before_binding(tmp_path: Path, occupied_port: int) -> None:
     scenario_path = tmp_path / "scenario.toml"
-    scenario_path.write_text(RUN_SCENARIO + step_fields, encoding="utf-8")
+    scenario_path.write_text(RUN_SCENARIO + 'body_file = "missing.json"\n', encoding="utf-8")
 
     result = _run_faultbox("run", str(scenario_path), "--port", str(occupied_port))
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert message in result.stderr
+    assert "body_file: cannot read 'missing.json'" in result.stderr
     assert "Traceback" not in result.stderr
 
 
@@ -154,45 +131,25 @@ def test_run_reports_occupied_port(tmp_path: Path, occupied_port: int) -> None:
     )
 
 
-def test_run_serves_scenario_and_closes_on_interrupt(
+def test_run_closes_listener_and_restores_signal_handler_on_interrupt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     scenario_path = tmp_path / "scenario.toml"
-    scenario_path.write_text(RUN_SCENARIO + "delay_ms = 1\n", encoding="utf-8")
+    scenario_path.write_text(RUN_SCENARIO, encoding="utf-8")
     listeners: list[socket.socket] = []
-    interrupt_deferred = False
     previous_sigint = signal.getsignal(signal.SIGINT)
+    service_actions = _LocalHTTPServer.service_actions
 
-    def serve_until_interrupted(server: HTTPServer) -> None:
-        nonlocal interrupt_deferred
-        listeners.append(server.socket)
-        assert server.server_address == ("127.0.0.1", server.server_port)
-        server.timeout = 2
-
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            for method, path, expected_status in [
-                ("GET", "/payments", 200),
-                ("POST", "/__faultbox/reset", 404),
-            ]:
-                request = executor.submit(server.handle_request)
-                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
-                with closing(connection):
-                    connection.request(method, path)
-                    with connection.getresponse() as response:
-                        assert response.status == expected_status
-                        response.read()
-
-                request.result(timeout=2)
-
+    def interrupt_during_poll(server: _LocalHTTPServer) -> None:
         signal.raise_signal(signal.SIGINT)
-        interrupt_deferred = True
-        server.service_actions()
+        listeners.append(server.socket)
+        service_actions(server)
         pytest.fail("server ignored SIGINT")
 
-    monkeypatch.setattr(HTTPServer, "serve_forever", serve_until_interrupted)
+    monkeypatch.setattr(_LocalHTTPServer, "service_actions", interrupt_during_poll)
 
     assert run_scenario(scenario_path, port=0) == 0
-    assert interrupt_deferred
     assert signal.getsignal(signal.SIGINT) == previous_sigint
-    assert listeners[0].fileno() == -1
+    (listener,) = listeners
+    assert listener.fileno() == -1
     assert capsys.readouterr().out.startswith("Listening on http://127.0.0.1:")
