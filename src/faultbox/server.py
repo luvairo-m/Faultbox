@@ -40,6 +40,7 @@ def _split_request_target(target: str) -> tuple[str, str]:
         return path, query
 
     url = urlsplit(target)
+
     if url.scheme not in ("http", "https") or not url.netloc:
         raise ValueError("expected a path or an absolute HTTP URL")
 
@@ -67,6 +68,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
     def _handle_scenario_request(self) -> None:
         self.request_body_preview = RequestBodyPreview(b"", False)
+
         # BaseHTTPRequestHandler убирает лишние начальные / из self.path.
         target = self.requestline.split()[1]
 
@@ -172,6 +174,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
                 # read1 читает из сокета не больше одного раза за итерацию.
                 chunk = self.rfile.read1(min(remaining, 64 * 1024))
+
                 if not chunk:
                     raise EOFError("Incomplete request body")
 
@@ -219,6 +222,7 @@ class _LocalHTTPServer(ThreadingHTTPServer):
 
     def get_request(self) -> tuple[socket, tuple[str, int]]:
         connection, address = super().get_request()
+
         with self._connections_lock:
             self._connections.add(connection)
 
