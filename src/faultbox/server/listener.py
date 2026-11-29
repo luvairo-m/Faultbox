@@ -1,0 +1,81 @@
+"""Управление соединениями, задержками и остановкой сервера."""
+
+from __future__ import annotations
+
+import sys
+from contextlib import suppress
+from http.server import ThreadingHTTPServer
+from socket import SHUT_RDWR, socket
+from threading import TIMEOUT_MAX, Event, Lock
+from types import FrameType
+
+from faultbox.engine.runtime import ScenarioEngine
+from faultbox.server.handler import _ScenarioHandler
+
+
+HOST = "127.0.0.1"
+
+
+class _LocalHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = sys.platform != "win32"
+    daemon_threads = False
+    block_on_close = True
+
+    def __init__(self, port: int, engine: ScenarioEngine) -> None:
+        self.engine = engine
+        self._stopping = Event()
+        self._interrupt_requested = False
+        self._connections: set[socket] = set()
+        self._connections_lock = Lock()
+        super().__init__((HOST, port), _ScenarioHandler)
+
+    def get_request(self) -> tuple[socket, tuple[str, int]]:
+        connection, address = super().get_request()
+
+        with self._connections_lock:
+            self._connections.add(connection)
+
+        return connection, address
+
+    # Базовый тип учитывает UDP. Этот сервер принимает только TCP-сокеты.
+    def close_request(self, request: socket) -> None:  # type: ignore[override]
+        with self._connections_lock:
+            self._connections.discard(request)
+
+        super().close_request(request)
+
+    def request_interrupt(self, signum: int, frame: FrameType | None) -> None:
+        # Откладываем Ctrl+C до завершения запуска потока.
+        self._interrupt_requested = True
+
+    def service_actions(self) -> None:
+        if self._interrupt_requested:
+            raise KeyboardInterrupt
+
+    def delay_interrupted(self, delay_ms: int) -> bool:
+        # Задержка из TOML может превышать предел тайм-аута Event.wait.
+        while delay_ms > 0:
+            interval_ms = min(delay_ms, int(TIMEOUT_MAX) * 1000)
+
+            if self._stopping.wait(interval_ms / 1000):
+                return True
+
+            delay_ms -= interval_ms
+
+        return False
+
+    def server_close(self) -> None:
+        self._stopping.set()
+
+        with self._connections_lock:
+            for connection in self._connections:
+                # shutdown() может вернуть ошибку, если клиент уже отключился.
+                with suppress(OSError):
+                    connection.shutdown(SHUT_RDWR)
+
+        super().server_close()
+
+
+def create_server(port: int, engine: ScenarioEngine) -> _LocalHTTPServer:
+    """Открыть HTTP-сокет на 127.0.0.1. Его закрывает вызывающий код."""
+    return _LocalHTTPServer(port, engine)

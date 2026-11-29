@@ -1,58 +1,23 @@
-"""Локальный HTTP-сервер для ответов по сценарию."""
+"""Обработка HTTP-запросов и отправка ответов сценария."""
 
 from __future__ import annotations
 
-import sys
-from contextlib import suppress
-from dataclasses import dataclass
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socket import SHUT_RDWR, socket
-from threading import TIMEOUT_MAX, Event, Lock
+from http.server import BaseHTTPRequestHandler
 from time import monotonic
-from types import FrameType
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from faultbox.engine.models import AssignedResponse, RequestContext
-from faultbox.engine.runtime import ScenarioEngine
+from faultbox.server.models import RequestBodyPreview
 
 
-HOST = "127.0.0.1"
+if TYPE_CHECKING:
+    from faultbox.server.listener import _LocalHTTPServer
+
+
 MAX_REQUEST_BODY_BYTES = 1024 * 1024
 BODY_PREVIEW_BYTES = 4096
-
-
-@dataclass(frozen=True)
-class RequestBodyPreview:
-    """Сохранённое начало тела запроса для диагностики."""
-
-    data: bytes
-    truncated: bool
-
-
-def _split_request_target(target: str) -> tuple[str, str]:
-    if "#" in target:
-        raise ValueError("request target cannot contain a fragment")
-
-    if target.startswith("/"):
-        # urlsplit счёл бы часть пути после // адресом узла.
-        path, _, query = target.partition("?")
-        return path, query
-
-    url = urlsplit(target)
-
-    if url.scheme not in ("http", "https") or not url.netloc:
-        raise ValueError("expected a path or an absolute HTTP URL")
-
-    return url.path or "/", url.query
-
-
-def _decode_request_header(value: str) -> str:
-    # Кодировка Latin-1 позволяет восстановить исходные байты заголовка.
-    try:
-        return value.encode("latin-1").decode("utf-8")
-    except UnicodeDecodeError:
-        return value
 
 
 class _ScenarioHandler(BaseHTTPRequestHandler):
@@ -73,7 +38,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         target = self.requestline.split()[1]
 
         try:
-            path, query = _split_request_target(target)
+            path, query = self._split_request_target(target)
         except ValueError:
             self.send_error(HTTPStatus.BAD_REQUEST, "Invalid request target")
             return
@@ -96,7 +61,8 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             method=self.command,
             path=path,
             headers={
-                name.lower(): _decode_request_header(value) for name, value in self.headers.items()
+                name.lower(): self._decode_request_header(value)
+                for name, value in self.headers.items()
             },
             query=parse_qs(query, keep_blank_values=True),
         )
@@ -114,6 +80,31 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
     do_GET = _handle_scenario_request
     do_POST = _handle_scenario_request
+
+    @staticmethod
+    def _split_request_target(target: str) -> tuple[str, str]:
+        if "#" in target:
+            raise ValueError("request target cannot contain a fragment")
+
+        if target.startswith("/"):
+            # urlsplit счёл бы часть пути после // адресом узла.
+            path, _, query = target.partition("?")
+            return path, query
+
+        url = urlsplit(target)
+
+        if url.scheme not in ("http", "https") or not url.netloc:
+            raise ValueError("expected a path or an absolute HTTP URL")
+
+        return url.path or "/", url.query
+
+    @staticmethod
+    def _decode_request_header(value: str) -> str:
+        # Кодировка Latin-1 позволяет восстановить исходные байты заголовка.
+        try:
+            return value.encode("latin-1").decode("utf-8")
+        except UnicodeDecodeError:
+            return value
 
     def _request_body_length(self) -> int | None:
         lengths = [value for name, value in self.headers.items() if name.lower() == "content-length"]
@@ -205,68 +196,3 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         if body:
             self.wfile.write(body)
-
-
-class _LocalHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = sys.platform != "win32"
-    daemon_threads = False
-    block_on_close = True
-
-    def __init__(self, port: int, engine: ScenarioEngine) -> None:
-        self.engine = engine
-        self._stopping = Event()
-        self._interrupt_requested = False
-        self._connections: set[socket] = set()
-        self._connections_lock = Lock()
-        super().__init__((HOST, port), _ScenarioHandler)
-
-    def get_request(self) -> tuple[socket, tuple[str, int]]:
-        connection, address = super().get_request()
-
-        with self._connections_lock:
-            self._connections.add(connection)
-
-        return connection, address
-
-    # Базовый тип учитывает UDP. Этот сервер принимает только TCP-сокеты.
-    def close_request(self, request: socket) -> None:  # type: ignore[override]
-        with self._connections_lock:
-            self._connections.discard(request)
-
-        super().close_request(request)
-
-    def request_interrupt(self, signum: int, frame: FrameType | None) -> None:
-        # Откладываем Ctrl+C до завершения запуска потока.
-        self._interrupt_requested = True
-
-    def service_actions(self) -> None:
-        if self._interrupt_requested:
-            raise KeyboardInterrupt
-
-    def delay_interrupted(self, delay_ms: int) -> bool:
-        # Задержка из TOML может превышать предел тайм-аута Event.wait.
-        while delay_ms > 0:
-            interval_ms = min(delay_ms, int(TIMEOUT_MAX) * 1000)
-
-            if self._stopping.wait(interval_ms / 1000):
-                return True
-
-            delay_ms -= interval_ms
-
-        return False
-
-    def server_close(self) -> None:
-        self._stopping.set()
-
-        with self._connections_lock:
-            for connection in self._connections:
-                # shutdown() может вернуть ошибку, если клиент уже отключился.
-                with suppress(OSError):
-                    connection.shutdown(SHUT_RDWR)
-
-        super().server_close()
-
-
-def create_server(port: int, engine: ScenarioEngine) -> _LocalHTTPServer:
-    """Открыть HTTP-сокет на 127.0.0.1. Его закрывает вызывающий код."""
-    return _LocalHTTPServer(port, engine)

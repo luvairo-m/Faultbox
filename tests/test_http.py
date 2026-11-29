@@ -7,11 +7,13 @@ from threading import Event, Thread, current_thread
 
 import pytest
 
-from faultbox import server as http_server
 from faultbox.engine.models import AssignedResponse, RequestContext
 from faultbox.engine.runtime import ScenarioEngine
 from faultbox.scenario.loader import load_scenario
 from faultbox.server import HOST, create_server
+from faultbox.server import handler as http_handler
+from faultbox.server import listener as http_listener
+from faultbox.server.models import RequestBodyPreview
 
 
 DELAY_SCENARIO = Path(__file__).resolve().parents[1] / "examples" / "delay.toml"
@@ -154,8 +156,8 @@ def test_other_requests_finish_while_first_step_is_delayed(
             assert release.wait(timeout=5)
             return False
 
-    monkeypatch.setattr(http_server, "Event", ControlledWait)
-    monkeypatch.setattr(http_server, "TIMEOUT_MAX", 2)
+    monkeypatch.setattr(http_listener, "Event", ControlledWait)
+    monkeypatch.setattr(http_listener, "TIMEOUT_MAX", 2)
 
     with _running_server(DELAY_SCENARIO) as port:
         with closing(HTTPConnection(HOST, port, timeout=2)) as first:
@@ -199,9 +201,9 @@ def test_timed_out_client_does_not_undo_assignment(
         assignment_numbers.append(response.assignment_number)
         return response
 
-    end_headers = http_server._ScenarioHandler.end_headers
+    end_headers = http_handler._ScenarioHandler.end_headers
 
-    def fail_first_write(handler: http_server._ScenarioHandler) -> None:
+    def fail_first_write(handler: http_handler._ScenarioHandler) -> None:
         # TCP не всегда сообщает о разрыве при первой записи.
         if not failed_writes:
             failed_writes.append(current_thread())
@@ -210,9 +212,9 @@ def test_timed_out_client_does_not_undo_assignment(
 
         end_headers(handler)
 
-    monkeypatch.setattr(http_server, "Event", ControlledWait)
+    monkeypatch.setattr(http_listener, "Event", ControlledWait)
     monkeypatch.setattr(ScenarioEngine, "next_response", record_assignment)
-    monkeypatch.setattr(http_server._ScenarioHandler, "end_headers", fail_first_write)
+    monkeypatch.setattr(http_handler._ScenarioHandler, "end_headers", fail_first_write)
 
     with _running_server(DELAY_SCENARIO) as port:
         try:
@@ -248,16 +250,16 @@ def test_server_close_interrupts_delay_and_joins_active_workers(
             wait_started.set()
             return super().wait(timeout)
 
-    setup = http_server._ScenarioHandler.setup
+    setup = http_handler._ScenarioHandler.setup
 
-    def record_worker(handler: http_server._ScenarioHandler) -> None:
+    def record_worker(handler: http_handler._ScenarioHandler) -> None:
         setup(handler)
         workers.append(current_thread())
         if len(workers) == 2:
             idle_connected.set()
 
-    monkeypatch.setattr(http_server, "Event", ObservedWait)
-    monkeypatch.setattr(http_server._ScenarioHandler, "setup", record_worker)
+    monkeypatch.setattr(http_listener, "Event", ObservedWait)
+    monkeypatch.setattr(http_handler._ScenarioHandler, "setup", record_worker)
 
     with socket() as client, socket() as idle:
         with _running_server(DELAY_SCENARIO) as port:
@@ -493,14 +495,14 @@ def test_rejects_unsupported_body_framing_before_reading_or_assigning(
 def test_reads_body_and_keeps_only_a_bounded_preview(
     request_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, request_body: bytes
 ) -> None:
-    previews: list[http_server.RequestBodyPreview] = []
+    previews: list[RequestBodyPreview] = []
 
     def capture_preview(
-        handler: http_server._ScenarioHandler, code: int | str = "-", size: int | str = "-"
+        handler: http_handler._ScenarioHandler, code: int | str = "-", size: int | str = "-"
     ) -> None:
         previews.append(handler.request_body_preview)
 
-    monkeypatch.setattr(http_server._ScenarioHandler, "log_request", capture_preview)
+    monkeypatch.setattr(http_handler._ScenarioHandler, "log_request", capture_preview)
     with _running_server(request_scenario_path) as port:
         status, _, body = _request(port, method, "/body", body=request_body)
 
@@ -514,11 +516,11 @@ def test_reads_body_and_keeps_only_a_bounded_preview(
 def test_incomplete_body_does_not_consume_a_step(
     request_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    monkeypatch.setattr(http_server._ScenarioHandler, "timeout", 0.1)
+    monkeypatch.setattr(http_handler._ScenarioHandler, "timeout", 0.1)
     if failure == "deadline":
         # Общий тайм-аут действует, даже если данные продолжают поступать.
         read_times = iter([0.0, 0.0, 1.0])
-        monkeypatch.setattr(http_server, "monotonic", lambda: next(read_times, 1.0))
+        monkeypatch.setattr(http_handler, "monotonic", lambda: next(read_times, 1.0))
 
     request = b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4097\r\n\r\n"
     request += b"x" * 4096
