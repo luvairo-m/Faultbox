@@ -6,21 +6,23 @@ import json
 from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
-from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
-from faultbox.control_paths import CONTROL_PREFIX, RESET_PATH
+from faultbox.constants import CONTROL_PREFIX, RESET_PATH, VERIFY_PATH
 from faultbox.engine import AssignedResponse, RequestContext
+from faultbox.server.control_routes import ControlOperation, ControlResponse, execute_control_route
 from faultbox.server.models import RequestBodyPreview
+from faultbox.server.request_body import (
+    BODY_PREVIEW_BYTES,
+    MAX_REQUEST_BODY_BYTES,
+    RequestBodyError,
+    read_request_body,
+)
 
 
 if TYPE_CHECKING:
     from faultbox.server.listener import _LocalHTTPServer
-
-
-MAX_REQUEST_BODY_BYTES = 1024 * 1024
-BODY_PREVIEW_BYTES = 4096
 
 
 class _ScenarioHandler(BaseHTTPRequestHandler):
@@ -55,6 +57,78 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
     do_GET = _handle_request
     do_POST = _handle_request
 
+    @staticmethod
+    def _split_request_target(target: str) -> tuple[str, str]:
+        if "#" in target:
+            raise ValueError("request target cannot contain a fragment")
+
+        if target.startswith("/"):
+            # urlsplit счёл бы часть пути после // адресом узла.
+            path, _, query = target.partition("?")
+            return path, query
+
+        url = urlsplit(target)
+
+        if url.scheme not in ("http", "https") or not url.netloc:
+            raise ValueError("expected a path or an absolute HTTP URL")
+
+        return url.path or "/", url.query
+
+    def _handle_control_request(self, path: str, query: str) -> None:
+        if path not in (RESET_PATH, VERIFY_PATH) or query:
+            self._send_control_error(HTTPStatus.NOT_FOUND, "Unknown control endpoint")
+            return
+
+        operation: ControlOperation
+
+        if path == RESET_PATH:
+            operation, action = "reset", "reset state"
+        else:
+            operation, action = "verify", "verify counts"
+
+        body = self._read_control_body(action)
+
+        if body is None:
+            return
+
+        response = execute_control_route(operation, body.data, self.server.engine)
+        self._send_control_response(response)
+
+    def _read_control_body(self, action: str) -> RequestBodyPreview | None:
+        if self.command != "POST":
+            self._send_control_error(HTTPStatus.METHOD_NOT_ALLOWED, f"Use POST to {action}")
+            return None
+
+        content_type = self.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+
+        if content_type != "application/json":
+            self._send_control_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Expected application/json")
+            return None
+
+        return self._read_body(self._send_control_error, preview_bytes=MAX_REQUEST_BODY_BYTES)
+
+    def _send_control_error(self, status: HTTPStatus, message: str) -> None:
+        self._send_control_response(ControlResponse(status, {"error": message}))
+
+    def _send_control_response(self, response: ControlResponse) -> None:
+        body = None if response.payload is None else json.dumps(response.payload).encode("utf-8")
+
+        self.send_response(response.status)
+
+        if body is not None:
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+
+        self.send_header("Connection", "close")
+
+        if response.status == HTTPStatus.METHOD_NOT_ALLOWED:
+            self.send_header("Allow", "POST")
+
+        self.end_headers()
+
+        if body is not None:
+            self.wfile.write(body)
+
     def _handle_scenario_request(self, path: str, query: str) -> None:
         preview = self._read_body(self.send_error)
 
@@ -84,84 +158,6 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         self._send_scenario_response(response)
 
-    def _handle_control_request(self, path: str, query: str) -> None:
-        if path != RESET_PATH or query:
-            self._send_control_error(HTTPStatus.NOT_FOUND, "Unknown control endpoint")
-            return
-
-        if self.command != "POST":
-            self._send_control_error(HTTPStatus.METHOD_NOT_ALLOWED, "Use POST to reset state")
-            return
-
-        content_type = self.headers.get("Content-Type", "").partition(";")[0].strip().lower()
-
-        if content_type != "application/json":
-            self._send_control_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Expected application/json")
-            return
-
-        body = self._read_body(self._send_control_error, preview_bytes=MAX_REQUEST_BODY_BYTES)
-
-        if body is None:
-            return
-
-        try:
-            test_case_id = self._parse_reset_request(body.data)
-        except (ValueError, RecursionError):
-            self._send_control_error(HTTPStatus.BAD_REQUEST, "Invalid reset payload")
-            return
-
-        self.server.engine.reset(test_case_id)
-        self.send_response(HTTPStatus.NO_CONTENT)
-        self.send_header("Connection", "close")
-        self.end_headers()
-
-    @staticmethod
-    def _parse_reset_request(body: bytes) -> str | None:
-        payload: object = json.loads(body.decode("utf-8"))
-
-        if payload == {}:
-            return None
-
-        if isinstance(payload, dict) and payload.keys() == {"test_case_id"}:
-            test_case_id = payload["test_case_id"]
-
-            if isinstance(test_case_id, str):
-                return test_case_id
-
-        raise ValueError("expected an empty object or a string test_case_id")
-
-    def _send_control_error(self, status: HTTPStatus, message: str) -> None:
-        body = json.dumps({"error": message}).encode("utf-8")
-
-        self.send_response(status)
-
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-
-        if status == HTTPStatus.METHOD_NOT_ALLOWED:
-            self.send_header("Allow", "POST")
-
-        self.end_headers()
-        self.wfile.write(body)
-
-    @staticmethod
-    def _split_request_target(target: str) -> tuple[str, str]:
-        if "#" in target:
-            raise ValueError("request target cannot contain a fragment")
-
-        if target.startswith("/"):
-            # urlsplit счёл бы часть пути после // адресом узла.
-            path, _, query = target.partition("?")
-            return path, query
-
-        url = urlsplit(target)
-
-        if url.scheme not in ("http", "https") or not url.netloc:
-            raise ValueError("expected a path or an absolute HTTP URL")
-
-        return url.path or "/", url.query
-
     @staticmethod
     def _decode_request_header(value: str) -> str:
         # Кодировка Latin-1 позволяет восстановить исходные байты заголовка.
@@ -169,98 +165,6 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             return value.encode("latin-1").decode("utf-8")
         except UnicodeDecodeError:
             return value
-
-    def _read_body(
-        self,
-        send_error: Callable[[HTTPStatus, str], None],
-        *,
-        preview_bytes: int = BODY_PREVIEW_BYTES,
-    ) -> RequestBodyPreview | None:
-        body_length = self._request_body_length(send_error)
-        if body_length is None:
-            return None
-
-        try:
-            return self._read_request_body(body_length, preview_bytes)
-        except EOFError:
-            send_error(HTTPStatus.BAD_REQUEST, "Incomplete request body")
-        except TimeoutError:
-            send_error(HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body")
-
-        return None
-
-    def _request_body_length(self, send_error: Callable[[HTTPStatus, str], None]) -> int | None:
-        # У запроса без версии HTTP заголовки могут быть обычным словарём.
-        lengths = [value for name, value in self.headers.items() if name.lower() == "content-length"]
-
-        if "Transfer-Encoding" in self.headers:
-            if lengths:
-                send_error(
-                    HTTPStatus.BAD_REQUEST,
-                    "Transfer-Encoding and Content-Length cannot be combined",
-                )
-            else:
-                send_error(HTTPStatus.NOT_IMPLEMENTED, "Transfer-Encoding is not supported")
-
-            return None
-
-        if "Expect" in self.headers:
-            send_error(HTTPStatus.EXPECTATION_FAILED, "Expect is not supported")
-            return None
-
-        if not lengths:
-            return 0
-
-        if len(lengths) != 1:
-            send_error(HTTPStatus.BAD_REQUEST, "Multiple Content-Length headers")
-            return None
-
-        value = lengths[0].strip(" \t")
-
-        if not value.isascii() or not value.isdecimal():
-            send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
-            return None
-
-        # Убираем ведущие нули перед проверкой числа цифр для int().
-        value = value.lstrip("0") or "0"
-
-        if len(value) <= len(str(MAX_REQUEST_BODY_BYTES)):
-            length = int(value)
-            if length <= MAX_REQUEST_BODY_BYTES:
-                return length
-
-        send_error(
-            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-            f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
-        )
-        return None
-
-    def _read_request_body(self, length: int, preview_bytes: int) -> RequestBodyPreview:
-        preview = bytearray()
-        remaining = length
-        deadline = monotonic() + self.timeout
-
-        try:
-            while remaining:
-                wait_seconds = deadline - monotonic()
-
-                if wait_seconds <= 0:
-                    raise TimeoutError
-
-                self.connection.settimeout(wait_seconds)
-
-                # read1 читает из сокета не больше одного раза за итерацию.
-                chunk = self.rfile.read1(min(remaining, 64 * 1024))
-
-                if not chunk:
-                    raise EOFError("Incomplete request body")
-
-                remaining -= len(chunk)
-                preview.extend(chunk[: preview_bytes - len(preview)])
-        finally:
-            self.connection.settimeout(self.timeout)
-
-        return RequestBodyPreview(bytes(preview), length > preview_bytes)
 
     def _send_scenario_response(self, response: AssignedResponse) -> None:
         body = response.body.encode("utf-8")
@@ -282,3 +186,22 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         if body:
             self.wfile.write(body)
+
+    def _read_body(
+        self,
+        send_error: Callable[[HTTPStatus, str], None],
+        *,
+        preview_bytes: int = BODY_PREVIEW_BYTES,
+    ) -> RequestBodyPreview | None:
+        try:
+            return read_request_body(
+                self.headers,
+                self.rfile,
+                self.connection,
+                timeout=self.timeout,
+                preview_bytes=preview_bytes,
+            )
+        except RequestBodyError as error:
+            send_error(error.status, str(error))
+
+        return None

@@ -1,6 +1,7 @@
 """Локальный HTTP-сервер для ответов по сценарию."""
 
-from faultbox.server.listener import DEFAULT_PORT, HOST, create_server
+from faultbox.constants import DEFAULT_PORT, HOST
+from faultbox.server.listener import create_server
 from faultbox.server.models import RequestBodyPreview
 
 

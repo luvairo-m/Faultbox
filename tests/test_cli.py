@@ -51,6 +51,7 @@ def test_installed_faultbox_shows_help(arguments: tuple[str, ...]) -> None:
     assert "check" in result.stdout
     assert "run" in result.stdout
     assert "reset" in result.stdout
+    assert "verify" in result.stdout
     assert result.stderr == ""
 
 
@@ -175,13 +176,69 @@ def test_installed_reset_clears_remote_state(
         assert (response.status, response.step_number, response.assignment_number) == expected
 
 
-def test_reset_times_out_when_server_does_not_respond(occupied_port: int) -> None:
+def test_installed_verify_reads_current_counts(readme_scenario_path: Path) -> None:
+    engine = ScenarioEngine(load_scenario(readme_scenario_path))
+    for group in ("A", "A", "B", ""):
+        engine.next_response(RequestContext("POST", "/payments", {"X-Test-Case-ID": group}))
+
+    assert engine.next_response(RequestContext("GET", "/users")) is not None
+
+    with create_server(0, engine) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        address = f"http://{HOST}:{server.server_port}"
+        verify = ("verify", "--server", address, "--route", "payments")
+
+        try:
+            mismatch = _run_faultbox(*verify, "--count", "3")
+            assert mismatch.returncode == 1
+            assert mismatch.stderr.strip() == (
+                "faultbox: route 'payments' (all test groups): expected 3, got 4"
+            )
+
+            for test_case, count in [(" A ", "2"), ("", "1")]:
+                result = _run_faultbox(*verify, "--count", count, f"--test-case={test_case}")
+                assert result.returncode == 0, result.stderr
+
+            unknown = _run_faultbox(
+                "verify", "--server", address, "--route", "missing", "--count", "0"
+            )
+            assert unknown.returncode == 1
+            assert "Unknown route 'missing'" in unknown.stderr
+
+            reset = _run_faultbox("reset", "--server", address, "--test-case", "A")
+            assert reset.returncode == 0
+
+            remaining = _run_faultbox(*verify, "--count", "2")
+            assert remaining.returncode == 0, remaining.stderr
+
+            cleared = _run_faultbox(*verify, "--count", "0", "--test-case", "A")
+            assert cleared.returncode == 0, cleared.stderr
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("count", ["-1", "1.5"])
+def test_verify_rejects_invalid_count(count: str) -> None:
+    result = _run_faultbox("verify", "--route", "payments", "--count", count)
+
+    assert result.returncode == 2
+    assert "argument --count: expected a non-negative integer" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "arguments", [("reset",), ("verify", "--route", "payments", "--count", "0")]
+)
+def test_control_command_times_out_when_server_does_not_respond(
+    arguments: tuple[str, ...], occupied_port: int
+) -> None:
     server = f"http://{HOST}:{occupied_port}"
-    result = _run_faultbox("reset", "--server", server)
+    result = _run_faultbox(*arguments, "--server", server)
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert result.stderr.strip() == f"faultbox: reset request to {server} failed: timed out"
+    assert result.stderr.strip() == f"faultbox: {arguments[0]} request to {server} failed: timed out"
 
 
 @pytest.mark.parametrize(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from string import ascii_letters, digits
 
-from faultbox.control_paths import CONTROL_PREFIX
+from faultbox.constants import CONTROL_PREFIX, TEST_CASE_HEADER
 from faultbox.scenario.models import HttpMethod, ResponseStep, Route, Scenario
 
 
@@ -81,7 +81,7 @@ def _validate_match_headers(headers: dict[str, str], field: str) -> None:
 
         normalized_name = name.lower()
 
-        if normalized_name == "x-test-case-id":
+        if normalized_name == TEST_CASE_HEADER:
             raise ValueError(f"{header_field}: header is reserved for test isolation")
 
         if normalized_name in seen_header_names:

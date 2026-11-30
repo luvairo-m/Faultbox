@@ -8,6 +8,7 @@ from itertools import repeat
 from logging import getLogger
 from threading import Lock
 
+from faultbox.constants import TEST_CASE_HEADER
 from faultbox.engine.models import AssignedResponse, RequestContext
 from faultbox.scenario.models import ResponseStep, Route, Scenario
 
@@ -28,6 +29,7 @@ class ScenarioEngine:
     """
 
     def __init__(self, scenario: Scenario) -> None:
+        self._route_ids = {route.id for route in scenario.routes}
         self._routes_by_method_and_path: dict[tuple[str, str], list[Route]] = {}
         self._states_by_test_case: dict[str | None, dict[str, _RouteState]] = {}
         self._state_lock = Lock()
@@ -44,7 +46,7 @@ class ScenarioEngine:
         if route is None:
             return None
 
-        test_case_id = headers.get("x-test-case-id", "").strip(" \t") or None
+        test_case_id = headers.get(TEST_CASE_HEADER, "").strip(" \t") or None
 
         with self._state_lock:
             route_states = self._states_by_test_case.setdefault(test_case_id, {})
@@ -70,6 +72,24 @@ class ScenarioEngine:
             body=body,
             delay_ms=step.delay_ms,
         )
+
+    def count_assignments(self, route_id: str, test_case_id: str | None = None) -> int | None:
+        """Снять счётчик под блокировкой или вернуть None для неизвестного маршрута."""
+
+        if route_id not in self._route_ids:
+            return None
+
+        with self._state_lock:
+            if test_case_id is None:
+                return sum(
+                    route_states[route_id].assignment_count
+                    for route_states in self._states_by_test_case.values()
+                    if route_id in route_states
+                )
+
+            group = test_case_id.strip(" \t") or None
+            state = self._states_by_test_case.get(group, {}).get(route_id)
+            return 0 if state is None else state.assignment_count
 
     def reset(self, test_case_id: str | None = None) -> None:
         """Атомарно сбросить состояние всех групп или одной группы теста."""
