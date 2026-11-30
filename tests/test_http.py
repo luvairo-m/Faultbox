@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, closing, contextmanager
 from http.client import HTTPConnection, HTTPMessage
@@ -122,7 +123,6 @@ def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_pat
         for method, target in [
             ("GET", "/payments"),
             ("POST", "/payments/"),
-            ("POST", "/__faultbox/reset"),
         ]:
             status, _, _ = _request(port, method, target, headers={"X-Test-Case-ID": "retry-a"})
             assert status == 404
@@ -144,6 +144,45 @@ def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_pat
                 assert (status, body) == (expected_status, expected_body)
                 if expected_status == 200:
                     assert headers["Content-Type"] == "application/json; charset=utf-8"
+
+
+@pytest.mark.parametrize(
+    ("method", "target", "content_type", "payload", "status", "error"),
+    [
+        ("GET", "/__faultbox/reset", "application/json", b"{}", 405, "Use POST to reset state"),
+        ("POST", "/__faultbox/unknown", "application/json", b"{}", 404, "Unknown control endpoint"),
+        ("POST", "/__faultbox/reset", "text/plain", b"{}", 415, "Expected application/json"),
+        ("POST", "/__faultbox/reset", "application/json", b"{", 400, "Invalid reset payload"),
+        (
+            "POST", "/__faultbox/reset", "application/json", b'{"test_case_id":null}',
+            400, "Invalid reset payload",
+        ),
+    ],
+    ids=["get", "unknown-path", "wrong-media-type", "malformed-json", "null-group"],
+)
+def test_rejected_control_request_leaves_scenario_state(
+    request_scenario_path: Path,
+    method: str,
+    target: str,
+    content_type: str,
+    payload: bytes,
+    status: int,
+    error: str,
+) -> None:
+    with _running_server(request_scenario_path) as port:
+        assert _request(port, "POST", "/body")[0] == 201
+        actual_status, headers, body = _request(
+            port, method, target, headers={"Content-Type": content_type}, body=payload
+        )
+        next_status, _, next_body = _request(port, "POST", "/body")
+
+    assert actual_status == status
+    assert headers["Content-Type"] == "application/json"
+    assert json.loads(body) == {"error": error}
+    if method == "GET":
+        assert headers["Allow"] == "POST"
+
+    assert (next_status, next_body) == (202, b"next")
 
 
 def test_other_requests_finish_while_first_step_is_delayed(
@@ -195,7 +234,16 @@ def test_reset_preserves_in_flight_response_and_loaded_body(
     def reset_before_send(handler: http_handler._ScenarioHandler, response: AssignedResponse) -> None:
         nonlocal restarted
         payment_file.write_bytes(b'{"status":"changed"}')
-        engine.reset()
+        status, headers, body = _request(
+            handler.server.server_port,
+            "POST",
+            "/__faultbox/reset",
+            headers={"Content-Type": "application/json"},
+            body=b"{}",
+        )
+        assert (status, body) == (204, b"")
+        assert "Content-Length" not in headers
+
         restarted = engine.next_response(request)
         send_response(handler, response)
 

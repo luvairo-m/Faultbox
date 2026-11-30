@@ -5,10 +5,14 @@ import subprocess
 import sysconfig
 from collections.abc import Iterator
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
 from faultbox.commands.run import run_scenario
+from faultbox.engine import RequestContext, ScenarioEngine
+from faultbox.scenario import load_scenario
+from faultbox.server import HOST, create_server
 from faultbox.server.listener import _LocalHTTPServer
 
 
@@ -21,6 +25,7 @@ path = "/payments"
 [[routes.steps]]
 status = 200
 """
+LONG_TEST_CASE_ID = "retry-" + "a" * 4096
 
 
 def _run_faultbox(*arguments: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -45,6 +50,7 @@ def test_installed_faultbox_shows_help(arguments: tuple[str, ...]) -> None:
     assert "--help" in result.stdout
     assert "check" in result.stdout
     assert "run" in result.stdout
+    assert "reset" in result.stdout
     assert result.stderr == ""
 
 
@@ -129,6 +135,65 @@ def test_run_reports_occupied_port(tmp_path: Path, occupied_port: int) -> None:
     assert result.stderr.strip() == (
         f"faultbox: cannot listen on 127.0.0.1:{occupied_port}: port is already in use"
     )
+
+
+@pytest.mark.parametrize(
+    "test_case",
+    [None, LONG_TEST_CASE_ID, ""],
+    ids=["all", "one-group", "common-group"],
+)
+def test_installed_reset_clears_remote_state(
+    readme_scenario_path: Path, test_case: str | None
+) -> None:
+    engine = ScenarioEngine(load_scenario(readme_scenario_path))
+    requests = {
+        group: RequestContext("POST", "/payments", {"X-Test-Case-ID": group})
+        for group in ("", LONG_TEST_CASE_ID, "retry-b")
+    }
+    for request in requests.values():
+        engine.next_response(request)
+        engine.next_response(request)
+
+    arguments = () if test_case is None else (f"--test-case={test_case}",)
+    with create_server(0, engine) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            result = _run_faultbox("reset", "--server", f"http://{HOST}:{server.server_port}", *arguments)
+        finally:
+            server.shutdown()
+            worker.join()
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == "Scenario state reset."
+    assert result.stderr == ""
+
+    for group, request in requests.items():
+        response = engine.next_response(request)
+        assert response is not None
+        expected = (500, 1, 1) if test_case in (None, group) else (200, 2, 3)
+        assert (response.status, response.step_number, response.assignment_number) == expected
+
+
+def test_reset_times_out_when_server_does_not_respond(occupied_port: int) -> None:
+    server = f"http://{HOST}:{occupied_port}"
+    result = _run_faultbox("reset", "--server", server)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == f"faultbox: reset request to {server} failed: timed out"
+
+
+@pytest.mark.parametrize(
+    "server",
+    ["localhost:8080", "http://localhost:65536"],
+)
+def test_reset_rejects_invalid_server_address(server: str) -> None:
+    result = _run_faultbox("reset", "--server", server)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "argument --server: expected an HTTP server URL" in result.stderr
 
 
 def test_run_closes_listener_and_restores_signal_handler_on_interrupt(

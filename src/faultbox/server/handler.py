@@ -1,13 +1,16 @@
-"""Обработка HTTP-запросов и отправка ответов сценария."""
+"""Обработка HTTP-запросов сценария и команд управления."""
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
+from faultbox.control_paths import CONTROL_PREFIX, RESET_PATH
 from faultbox.engine import AssignedResponse, RequestContext
 from faultbox.server.models import RequestBodyPreview
 
@@ -31,7 +34,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             # Разрыв соединения не отменяет назначение шага.
             return
 
-    def _handle_scenario_request(self) -> None:
+    def _handle_request(self) -> None:
         self.request_body_preview = RequestBodyPreview(b"", False)
 
         # BaseHTTPRequestHandler убирает лишние начальные / из self.path.
@@ -43,19 +46,22 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.BAD_REQUEST, "Invalid request target")
             return
 
-        body_length = self._request_body_length()
-
-        if body_length is None:
+        if path.startswith(CONTROL_PREFIX):
+            self._handle_control_request(path, query)
             return
 
-        try:
-            self.request_body_preview = self._read_request_body(body_length)
-        except EOFError:
-            self.send_error(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+        self._handle_scenario_request(path, query)
+
+    do_GET = _handle_request
+    do_POST = _handle_request
+
+    def _handle_scenario_request(self, path: str, query: str) -> None:
+        preview = self._read_body(self.send_error)
+
+        if preview is None:
             return
-        except TimeoutError:
-            self.send_error(HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body")
-            return
+
+        self.request_body_preview = preview
 
         request = RequestContext(
             method=self.command,
@@ -78,8 +84,66 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         self._send_scenario_response(response)
 
-    do_GET = _handle_scenario_request
-    do_POST = _handle_scenario_request
+    def _handle_control_request(self, path: str, query: str) -> None:
+        if path != RESET_PATH or query:
+            self._send_control_error(HTTPStatus.NOT_FOUND, "Unknown control endpoint")
+            return
+
+        if self.command != "POST":
+            self._send_control_error(HTTPStatus.METHOD_NOT_ALLOWED, "Use POST to reset state")
+            return
+
+        content_type = self.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+
+        if content_type != "application/json":
+            self._send_control_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Expected application/json")
+            return
+
+        body = self._read_body(self._send_control_error, preview_bytes=MAX_REQUEST_BODY_BYTES)
+
+        if body is None:
+            return
+
+        try:
+            test_case_id = self._parse_reset_request(body.data)
+        except (ValueError, RecursionError):
+            self._send_control_error(HTTPStatus.BAD_REQUEST, "Invalid reset payload")
+            return
+
+        self.server.engine.reset(test_case_id)
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    @staticmethod
+    def _parse_reset_request(body: bytes) -> str | None:
+        payload: object = json.loads(body.decode("utf-8"))
+
+        if payload == {}:
+            return None
+
+        if isinstance(payload, dict) and payload.keys() == {"test_case_id"}:
+            test_case_id = payload["test_case_id"]
+
+            if isinstance(test_case_id, str):
+                return test_case_id
+
+        raise ValueError("expected an empty object or a string test_case_id")
+
+    def _send_control_error(self, status: HTTPStatus, message: str) -> None:
+        body = json.dumps({"error": message}).encode("utf-8")
+
+        self.send_response(status)
+
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+
+        if status == HTTPStatus.METHOD_NOT_ALLOWED:
+            self.send_header("Allow", "POST")
+
+        self.end_headers()
+        self.wfile.write(body)
 
     @staticmethod
     def _split_request_target(target: str) -> tuple[str, str]:
@@ -106,36 +170,55 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         except UnicodeDecodeError:
             return value
 
-    def _request_body_length(self) -> int | None:
+    def _read_body(
+        self,
+        send_error: Callable[[HTTPStatus, str], None],
+        *,
+        preview_bytes: int = BODY_PREVIEW_BYTES,
+    ) -> RequestBodyPreview | None:
+        body_length = self._request_body_length(send_error)
+        if body_length is None:
+            return None
+
+        try:
+            return self._read_request_body(body_length, preview_bytes)
+        except EOFError:
+            send_error(HTTPStatus.BAD_REQUEST, "Incomplete request body")
+        except TimeoutError:
+            send_error(HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body")
+
+        return None
+
+    def _request_body_length(self, send_error: Callable[[HTTPStatus, str], None]) -> int | None:
         # У запроса без версии HTTP заголовки могут быть обычным словарём.
         lengths = [value for name, value in self.headers.items() if name.lower() == "content-length"]
 
         if "Transfer-Encoding" in self.headers:
             if lengths:
-                self.send_error(
+                send_error(
                     HTTPStatus.BAD_REQUEST,
                     "Transfer-Encoding and Content-Length cannot be combined",
                 )
             else:
-                self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Transfer-Encoding is not supported")
+                send_error(HTTPStatus.NOT_IMPLEMENTED, "Transfer-Encoding is not supported")
 
             return None
 
         if "Expect" in self.headers:
-            self.send_error(HTTPStatus.EXPECTATION_FAILED, "Expect is not supported")
+            send_error(HTTPStatus.EXPECTATION_FAILED, "Expect is not supported")
             return None
 
         if not lengths:
             return 0
 
         if len(lengths) != 1:
-            self.send_error(HTTPStatus.BAD_REQUEST, "Multiple Content-Length headers")
+            send_error(HTTPStatus.BAD_REQUEST, "Multiple Content-Length headers")
             return None
 
         value = lengths[0].strip(" \t")
 
         if not value.isascii() or not value.isdecimal():
-            self.send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            send_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
             return None
 
         # Убираем ведущие нули перед проверкой числа цифр для int().
@@ -146,13 +229,13 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             if length <= MAX_REQUEST_BODY_BYTES:
                 return length
 
-        self.send_error(
+        send_error(
             HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
             f"Request body exceeds {MAX_REQUEST_BODY_BYTES} bytes",
         )
         return None
 
-    def _read_request_body(self, length: int) -> RequestBodyPreview:
+    def _read_request_body(self, length: int, preview_bytes: int) -> RequestBodyPreview:
         preview = bytearray()
         remaining = length
         deadline = monotonic() + self.timeout
@@ -173,11 +256,11 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
                     raise EOFError("Incomplete request body")
 
                 remaining -= len(chunk)
-                preview.extend(chunk[: BODY_PREVIEW_BYTES - len(preview)])
+                preview.extend(chunk[: preview_bytes - len(preview)])
         finally:
             self.connection.settimeout(self.timeout)
 
-        return RequestBodyPreview(bytes(preview), length > BODY_PREVIEW_BYTES)
+        return RequestBodyPreview(bytes(preview), length > preview_bytes)
 
     def _send_scenario_response(self, response: AssignedResponse) -> None:
         body = response.body.encode("utf-8")

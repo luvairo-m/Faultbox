@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
-from faultbox.commands.check import check_scenario
-from faultbox.commands.run import run_scenario
+from faultbox.commands.check import check_scenario, configure_check_parser
+from faultbox.commands.reset import configure_reset_parser, reset_state
+from faultbox.commands.run import configure_run_parser, run_scenario
 
 
 def main() -> int:
@@ -20,6 +20,9 @@ def main() -> int:
     if arguments.command == "run":
         return run_scenario(arguments.scenario, arguments.port)
 
+    if arguments.command == "reset":
+        return reset_state(arguments.server, arguments.test_case)
+
     parser.print_help()
 
     return 0
@@ -32,30 +35,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command")
 
-    _configure_check_parser(subparsers.add_parser("check", help="Validate a TOML scenario."))
-    _configure_run_parser(subparsers.add_parser("run", help="Start the local HTTP server."))
+    configure_check_parser(subparsers.add_parser("check", help="Validate a TOML scenario."))
+    configure_run_parser(subparsers.add_parser("run", help="Start the local HTTP server."))
+    configure_reset_parser(subparsers.add_parser("reset", help="Reset a running server's state."))
 
     return parser
-
-
-def _configure_check_parser(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("scenario", type=Path, help="Path to the TOML scenario.")
-
-
-def _configure_run_parser(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("scenario", type=Path, help="Path to the TOML scenario.")
-    parser.add_argument(
-        "--port", type=_parse_port, default=8080, help="Port (default: %(default)s)."
-    )
-
-
-def _parse_port(value: str) -> int:
-    try:
-        port = int(value)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from error
-
-    if not 1 <= port <= 65535:
-        raise argparse.ArgumentTypeError("must be between 1 and 65535")
-
-    return port
