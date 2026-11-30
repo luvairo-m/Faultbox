@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from string import ascii_letters, digits
 
+from faultbox.control_paths import CONTROL_PREFIX
 from faultbox.scenario.models import HttpMethod, ResponseStep, Route, Scenario
 
 
@@ -67,8 +68,8 @@ def _validate_path(path: str, field: str) -> None:
     if any(ord(char) <= 32 or char == "\x7f" for char in path):
         raise ValueError(f"{field}: cannot contain spaces or control characters")
 
-    if path.startswith("/__faultbox/"):
-        raise ValueError(f"{field}: prefix /__faultbox/ is reserved")
+    if path.startswith(CONTROL_PREFIX):
+        raise ValueError(f"{field}: prefix {CONTROL_PREFIX} is reserved")
 
 
 def _validate_match_headers(headers: dict[str, str], field: str) -> None:
