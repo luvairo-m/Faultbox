@@ -154,11 +154,12 @@ def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_pat
         ("POST", "/__faultbox/reset", "text/plain", b"{}", 415, "Expected application/json"),
         ("POST", "/__faultbox/reset", "application/json", b"{", 400, "Invalid reset payload"),
         (
-            "POST", "/__faultbox/reset", "application/json", b'{"test_case_id":null}',
-            400, "Invalid reset payload",
+            "POST", "/__faultbox/verify", "application/json",
+            b'{"route_id":"post-body","test_case_id":null}',
+            400, "Invalid verify payload",
         ),
     ],
-    ids=["get", "unknown-path", "wrong-media-type", "malformed-json", "null-group"],
+    ids=["get", "unknown-path", "wrong-media-type", "malformed-json", "null-verify-group"],
 )
 def test_rejected_control_request_leaves_scenario_state(
     request_scenario_path: Path,
@@ -294,6 +295,17 @@ def test_timed_out_client_does_not_undo_assignment(
 
         send_response(handler, response)
 
+    def read_count(port: int) -> int:
+        status, _, body = _request(
+            port,
+            "POST",
+            "/__faultbox/verify",
+            headers={"Content-Type": "application/json"},
+            body=b'{"route_id":"slow"}',
+        )
+        assert status == 200
+        return json.loads(body)["count"]
+
     monkeypatch.setattr(http_listener, "Event", ControlledWait)
     monkeypatch.setattr(http_handler._ScenarioHandler, "_send_scenario_response", send_with_disconnect)
 
@@ -302,6 +314,7 @@ def test_timed_out_client_does_not_undo_assignment(
             with create_connection((HOST, port), timeout=2) as client:
                 client.sendall(b"GET /slow HTTP/1.0\r\n\r\n")
                 assert wait_started.wait(timeout=2)
+                assert read_count(port) == 1
                 client.settimeout(0.1)
 
                 with pytest.raises(TimeoutError):
@@ -310,6 +323,7 @@ def test_timed_out_client_does_not_undo_assignment(
             client_closed.set()
 
         assert write_started.wait(timeout=2)
+        assert read_count(port) == 1
         status, _, body = _request(port, "GET", "/slow")
 
     assert (status, body) == (200, b"Next response")

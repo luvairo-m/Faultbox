@@ -10,7 +10,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
-from faultbox.control_paths import CONTROL_PREFIX, RESET_PATH
+from faultbox.constants import CONTROL_PREFIX, RESET_PATH, VERIFY_PATH
 from faultbox.engine import AssignedResponse, RequestContext
 from faultbox.server.models import RequestBodyPreview
 
@@ -85,12 +85,13 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         self._send_scenario_response(response)
 
     def _handle_control_request(self, path: str, query: str) -> None:
-        if path != RESET_PATH or query:
+        if path not in (RESET_PATH, VERIFY_PATH) or query:
             self._send_control_error(HTTPStatus.NOT_FOUND, "Unknown control endpoint")
             return
 
         if self.command != "POST":
-            self._send_control_error(HTTPStatus.METHOD_NOT_ALLOWED, "Use POST to reset state")
+            action = "reset state" if path == RESET_PATH else "verify counts"
+            self._send_control_error(HTTPStatus.METHOD_NOT_ALLOWED, f"Use POST to {action}")
             return
 
         content_type = self.headers.get("Content-Type", "").partition(";")[0].strip().lower()
@@ -104,34 +105,64 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
+        command = "reset" if path == RESET_PATH else "verify"
+        invalid_payload = f"Invalid {command} payload"
+
         try:
-            test_case_id = self._parse_reset_request(body.data)
+            payload, test_case_id = self._parse_control_payload(body.data)
         except (ValueError, RecursionError):
-            self._send_control_error(HTTPStatus.BAD_REQUEST, "Invalid reset payload")
+            self._send_control_error(HTTPStatus.BAD_REQUEST, invalid_payload)
             return
 
+        if path == RESET_PATH and not payload:
+            self._reset_state(test_case_id)
+            return
+
+        route_id = payload.get("route_id")
+
+        if path == VERIFY_PATH and payload.keys() == {"route_id"} and isinstance(route_id, str):
+            self._send_assignment_count(route_id, test_case_id)
+            return
+
+        self._send_control_error(HTTPStatus.BAD_REQUEST, invalid_payload)
+
+    @staticmethod
+    def _parse_control_payload(body: bytes) -> tuple[dict[str, object], str | None]:
+        payload: object = json.loads(body.decode("utf-8"))
+
+        if not isinstance(payload, dict):
+            raise ValueError("expected a JSON object")
+
+        if "test_case_id" not in payload:
+            return payload, None
+
+        test_case_id = payload.pop("test_case_id")
+
+        if not isinstance(test_case_id, str):
+            raise ValueError("expected a string test_case_id")
+
+        return payload, test_case_id
+
+    def _reset_state(self, test_case_id: str | None) -> None:
         self.server.engine.reset(test_case_id)
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Connection", "close")
         self.end_headers()
 
-    @staticmethod
-    def _parse_reset_request(body: bytes) -> str | None:
-        payload: object = json.loads(body.decode("utf-8"))
+    def _send_assignment_count(self, route_id: str, test_case_id: str | None) -> None:
+        count = self.server.engine.count_assignments(route_id, test_case_id)
 
-        if payload == {}:
-            return None
+        if count is None:
+            self._send_control_error(HTTPStatus.NOT_FOUND, f"Unknown route {route_id!r}")
+            return
 
-        if isinstance(payload, dict) and payload.keys() == {"test_case_id"}:
-            test_case_id = payload["test_case_id"]
-
-            if isinstance(test_case_id, str):
-                return test_case_id
-
-        raise ValueError("expected an empty object or a string test_case_id")
+        self._send_control_json(HTTPStatus.OK, {"count": count})
 
     def _send_control_error(self, status: HTTPStatus, message: str) -> None:
-        body = json.dumps({"error": message}).encode("utf-8")
+        self._send_control_json(status, {"error": message})
+
+    def _send_control_json(self, status: HTTPStatus, payload: dict[str, str | int]) -> None:
+        body = json.dumps(payload).encode("utf-8")
 
         self.send_response(status)
 

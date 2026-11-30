@@ -7,6 +7,7 @@ import argparse
 from faultbox.commands.check import check_scenario, configure_check_parser
 from faultbox.commands.reset import configure_reset_parser, reset_state
 from faultbox.commands.run import configure_run_parser, run_scenario
+from faultbox.commands.verify import configure_verify_parser, verify_count
 
 
 def main() -> int:
@@ -23,6 +24,9 @@ def main() -> int:
     if arguments.command == "reset":
         return reset_state(arguments.server, arguments.test_case)
 
+    if arguments.command == "verify":
+        return verify_count(arguments.server, arguments.route, arguments.count, arguments.test_case)
+
     parser.print_help()
 
     return 0
@@ -38,5 +42,6 @@ def _build_parser() -> argparse.ArgumentParser:
     configure_check_parser(subparsers.add_parser("check", help="Validate a TOML scenario."))
     configure_run_parser(subparsers.add_parser("run", help="Start the local HTTP server."))
     configure_reset_parser(subparsers.add_parser("reset", help="Reset a running server's state."))
+    configure_verify_parser(subparsers.add_parser("verify", help="Check a route's assignment count."))
 
     return parser

@@ -9,12 +9,9 @@ from socket import SHUT_RDWR, socket
 from threading import TIMEOUT_MAX, Event, Lock
 from types import FrameType
 
+from faultbox.constants import HOST
 from faultbox.engine import ScenarioEngine
 from faultbox.server.handler import _ScenarioHandler
-
-
-HOST = "127.0.0.1"
-DEFAULT_PORT = 8080
 
 
 class _LocalHTTPServer(ThreadingHTTPServer):
