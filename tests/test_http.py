@@ -13,6 +13,7 @@ from faultbox.scenario import load_scenario
 from faultbox.server import HOST, RequestBodyPreview, create_server
 from faultbox.server import handler as http_handler
 from faultbox.server import listener as http_listener
+from faultbox.server import request_body
 
 
 DELAY_SCENARIO = Path(__file__).resolve().parents[1] / "examples" / "delay.toml"
@@ -611,7 +612,7 @@ def test_incomplete_body_does_not_consume_a_step(
     if failure == "deadline":
         # Общий тайм-аут действует, даже если данные продолжают поступать.
         read_times = iter([0.0, 0.0, 1.0])
-        monkeypatch.setattr(http_handler, "monotonic", lambda: next(read_times, 1.0))
+        monkeypatch.setattr(request_body, "monotonic", lambda: next(read_times, 1.0))
 
     request = b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4097\r\n\r\n"
     request += b"x" * 4096

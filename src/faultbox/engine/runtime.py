@@ -75,6 +75,7 @@ class ScenarioEngine:
 
     def count_assignments(self, route_id: str, test_case_id: str | None = None) -> int | None:
         """Снять счётчик под блокировкой или вернуть None для неизвестного маршрута."""
+
         if route_id not in self._route_ids:
             return None
 

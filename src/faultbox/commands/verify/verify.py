@@ -17,6 +17,7 @@ def verify_count(
 ) -> int:
     """Прочитать число назначений и сравнить его с ожидаемым."""
     payload = {"route_id": route_id}
+
     if test_case_id is not None:
         payload["test_case_id"] = test_case_id
 
@@ -38,6 +39,7 @@ def verify_count(
 
     if status != HTTPStatus.OK:
         detail = f"HTTP {status}"
+
         if isinstance(data, dict) and isinstance(data.get("error"), str):
             detail = f"{detail}: {data['error']}"
 
