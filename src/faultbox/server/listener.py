@@ -14,6 +14,7 @@ from faultbox.server.handler import _ScenarioHandler
 
 
 HOST = "127.0.0.1"
+DEFAULT_PORT = 8080
 
 
 class _LocalHTTPServer(ThreadingHTTPServer):
