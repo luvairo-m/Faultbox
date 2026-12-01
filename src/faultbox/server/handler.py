@@ -20,7 +20,7 @@ from faultbox.server.request_body import (
     RequestBodyError,
     read_request_body,
 )
-from faultbox.server.request_log import log_request_event
+from faultbox.server.request_log import log_request_details, log_request_event
 
 
 if TYPE_CHECKING:
@@ -46,23 +46,28 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             return
 
     def _handle_request(self) -> None:
-        self.request_body_preview = RequestBodyPreview(b"", False)
-
         # BaseHTTPRequestHandler убирает лишние начальные / из self.path.
         target = self.requestline.split()[1]
 
         try:
-            path, query = self._split_request_target(target)
+            path, query_string = self._split_request_target(target)
         except ValueError:
             self.send_error(HTTPStatus.BAD_REQUEST, "Invalid request target")
             return
 
         self._request_path = path
+        query = parse_qs(query_string, keep_blank_values=True)
 
         if path.startswith(CONTROL_PREFIX):
-            self._handle_control_request(path, query)
+            body = self._handle_control_request(path, query_string)
         else:
-            self._handle_scenario_request(path, query)
+            body = self._handle_scenario_request(path, query)
+
+        if self.server.verbose:
+            headers = [
+                (name, self._decode_request_header(value)) for name, value in self.headers.items()
+            ]
+            log_request_details(self.command, path, headers, query, body)
 
     do_GET = _handle_request
     do_POST = _handle_request
@@ -112,10 +117,10 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         return url.path or "/", url.query
 
-    def _handle_control_request(self, path: str, query: str) -> None:
+    def _handle_control_request(self, path: str, query: str) -> RequestBodyPreview | None:
         if path not in (RESET_PATH, VERIFY_PATH) or query:
             self._send_control_error(HTTPStatus.NOT_FOUND, "Unknown control endpoint")
-            return
+            return None
 
         operation: ControlOperation
 
@@ -127,10 +132,12 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         body = self._read_control_body(action)
 
         if body is None:
-            return
+            return None
 
         response = execute_control_route(operation, body.data, self.server.engine)
         self._send_control_response(response)
+
+        return body
 
     def _read_control_body(self, action: str) -> RequestBodyPreview | None:
         if self.command != "POST":
@@ -168,13 +175,14 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             if body is not None:
                 self.wfile.write(body)
 
-    def _handle_scenario_request(self, path: str, query: str) -> None:
-        preview = self._read_body(self.send_error)
+    def _handle_scenario_request(
+        self, path: str, query: dict[str, list[str]]
+    ) -> RequestBodyPreview | None:
+        preview_bytes = BODY_PREVIEW_BYTES if self.server.verbose else 0
+        preview = self._read_body(self.send_error, preview_bytes=preview_bytes)
 
         if preview is None:
-            return
-
-        self.request_body_preview = preview
+            return None
 
         request = RequestContext(
             method=self.command,
@@ -183,23 +191,25 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
                 name.lower(): self._decode_request_header(value)
                 for name, value in self.headers.items()
             },
-            query=parse_qs(query, keep_blank_values=True),
+            query=query,
         )
 
         response = self.server.engine.next_response(request)
 
         if response is None:
             self.send_error(HTTPStatus.NOT_FOUND)
-            return
+            return preview
 
         self._log_request_event("assigned", response.status, response)
 
         if self.server.delay_interrupted(response.delay_ms):
             self._log_request_event("interrupted", response.status, response)
-            return
+            return preview
 
         with self._log_response_write(response.status, response):
             self._send_scenario_response(response)
+
+        return preview
 
     @staticmethod
     def _decode_request_header(value: str) -> str:
@@ -233,7 +243,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         self,
         send_error: Callable[[HTTPStatus, str], None],
         *,
-        preview_bytes: int = BODY_PREVIEW_BYTES,
+        preview_bytes: int,
     ) -> RequestBodyPreview | None:
         try:
             return read_request_body(

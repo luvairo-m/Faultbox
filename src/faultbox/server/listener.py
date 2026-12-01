@@ -19,8 +19,9 @@ class _LocalHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
     block_on_close = True
 
-    def __init__(self, port: int, engine: ScenarioEngine) -> None:
+    def __init__(self, port: int, engine: ScenarioEngine, *, verbose: bool) -> None:
         self.engine = engine
+        self.verbose = verbose
         self._stopping = Event()
         self._interrupt_requested = False
         self._connections: set[socket] = set()
@@ -74,6 +75,6 @@ class _LocalHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def create_server(port: int, engine: ScenarioEngine) -> _LocalHTTPServer:
+def create_server(port: int, engine: ScenarioEngine, *, verbose: bool = False) -> _LocalHTTPServer:
     """Открыть HTTP-сокет на 127.0.0.1. Его закрывает вызывающий код."""
-    return _LocalHTTPServer(port, engine)
+    return _LocalHTTPServer(port, engine, verbose=verbose)
