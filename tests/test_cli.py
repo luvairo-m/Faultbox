@@ -1,14 +1,18 @@
+import json
 import os
 import signal
 import socket
 import subprocess
 import sysconfig
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
+from typing import TextIO
 
 import pytest
 
+from faultbox.commands.init import init_scenario
 from faultbox.commands.run import run_scenario
 from faultbox.engine import RequestContext, ScenarioEngine
 from faultbox.scenario import load_scenario
@@ -48,6 +52,7 @@ def test_installed_faultbox_shows_help(arguments: tuple[str, ...]) -> None:
     assert result.returncode == 0
     assert "faultbox" in result.stdout
     assert "--help" in result.stdout
+    assert "init" in result.stdout
     assert "check" in result.stdout
     assert "run" in result.stdout
     assert "reset" in result.stdout
@@ -85,6 +90,131 @@ def test_check_requires_scenario_argument() -> None:
     assert "required" in result.stderr
     assert "scenario" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_installed_init_retry_creates_checkable_scenario(tmp_path: Path) -> None:
+    directory = tmp_path / "project"
+    directory.mkdir()
+    scenario_path = directory / "scenario.toml"
+    response_path = directory / "responses" / "payment.json"
+
+    result = _run_faultbox("init", "retry", cwd=directory)
+
+    assert result.returncode == 0, result.stderr
+
+    response_body = response_path.read_text(encoding="utf-8")
+    assert json.loads(response_body)["status"] == "accepted"
+
+    check = _run_faultbox("check", str(scenario_path.relative_to(tmp_path)), cwd=tmp_path)
+    assert check.returncode == 0, check.stderr
+
+    scenario = load_scenario(scenario_path)
+    (route,) = scenario.routes
+    assert (route.id, route.method, route.path) == ("payments", "POST", "/payments")
+    assert route.steps[-1].body_file == "responses/payment.json"
+
+    engine = ScenarioEngine(scenario)
+    request = RequestContext("POST", "/payments")
+    for status in (500, 500, 200):
+        response = engine.next_response(request)
+        assert response is not None
+        assert response.status == status
+
+    assert response.body == response_body
+
+    scenario_bytes = scenario_path.read_bytes()
+    response_bytes = response_path.read_bytes()
+    repeat = _run_faultbox("init", "retry", cwd=directory)
+
+    assert repeat.returncode == 1
+    assert scenario_path.read_bytes() == scenario_bytes
+    assert response_path.read_bytes() == response_bytes
+
+
+@pytest.mark.parametrize(
+    ("template", "path", "expected_steps"),
+    [
+        ("timeout", "/slow", [(200, 3000, None)]),
+        ("rate-limit", "/items", [(429, 0, "1"), (200, 0, None)]),
+    ],
+)
+def test_installed_init_creates_single_file_template(
+    tmp_path: Path,
+    template: str,
+    path: str,
+    expected_steps: list[tuple[int, int, str | None]],
+) -> None:
+    result = _run_faultbox("init", template, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    scenario_path = tmp_path / "scenario.toml"
+    assert set(tmp_path.iterdir()) == {scenario_path}
+
+    (route,) = load_scenario(scenario_path).routes
+    assert (route.id, route.method, route.path) == (template, "GET", path)
+    assert [
+        (step.status, step.delay_ms, step.headers.get("Retry-After")) for step in route.steps
+    ] == expected_steps
+
+
+@pytest.mark.parametrize("existing", ["scenario.toml", "responses/payment.json", "responses"])
+def test_init_retry_rejects_partial_conflict(tmp_path: Path, existing: str) -> None:
+    existing_path = tmp_path / existing
+    existing_path.parent.mkdir(exist_ok=True)
+    existing_path.write_bytes(b"keep this content")
+    paths_before = set(tmp_path.rglob("*"))
+
+    result = _run_faultbox("init", "retry", cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.startswith("faultbox:")
+    assert str(existing_path) in result.stderr
+    assert existing_path.read_bytes() == b"keep this content"
+    assert set(tmp_path.rglob("*")) == paths_before
+
+
+@pytest.mark.parametrize("another_file", [False, True], ids=["empty", "another-file"])
+def test_init_retry_rolls_back_failed_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    another_file: bool,
+) -> None:
+    responses_dir = tmp_path / "responses"
+    scenario_path = tmp_path / "scenario.toml"
+    other_path = responses_dir / "other.json"
+    original_open = Path.open
+
+    @contextmanager
+    def open_with_write_error(
+        path: Path, mode: str, *, encoding: str, newline: str
+    ) -> Iterator[TextIO]:
+        with original_open(path, mode, encoding=encoding, newline=newline) as stream:
+            yield stream
+
+        if path == scenario_path:
+            if another_file:
+                with original_open(other_path, "xb") as other:
+                    other.write(b"keep this content")
+
+            raise OSError("disk full")
+
+    with monkeypatch.context() as write_error:
+        write_error.chdir(tmp_path)
+        write_error.setattr(Path, "open", open_with_write_error)
+        assert init_scenario("retry") == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == "faultbox: cannot create retry scenario: disk full"
+    assert not scenario_path.exists()
+    assert not (responses_dir / "payment.json").exists()
+
+    if another_file:
+        assert other_path.read_bytes() == b"keep this content"
+    else:
+        assert not responses_dir.exists()
 
 
 @pytest.fixture
