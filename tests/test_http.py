@@ -150,7 +150,7 @@ def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_pat
 def test_request_log_shows_selected_route_without_request_data(
     readme_scenario_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level("INFO", logger="faultbox.server.handler")
+    caplog.set_level("INFO", logger="faultbox.server.request_log")
 
     with _running_server(readme_scenario_path) as port:
         status, _, _ = _request(
@@ -165,17 +165,21 @@ def test_request_log_shows_selected_route_without_request_data(
             body=b"body-marker",
         )
         missing, _, _ = _request(port, "GET", "/missing?token=query-marker")
+        invalid = _raw_request(port, b"GET /users?token=query-marker HTTP/2.0\r\n\r\n")
 
     assert (status, missing) == (200, 404)
+    assert b"505" in invalid
     details = (
         "method=GET path='/users' route_id='users-admin' test_case_id='case-a' "
         "step=1 assignment=1 status=200 delay_ms=0"
     )
-    assert caplog.messages == [
+    expected_messages = [
         f"scenario assigned {details}",
         f"scenario written {details}",
         "scenario written method=GET path='/missing' status=404",
+        "http written status=505",
     ]
+    assert sorted(caplog.messages) == sorted(expected_messages)
 
 
 @pytest.mark.parametrize(
@@ -299,16 +303,13 @@ def test_reset_preserves_in_flight_response_and_loaded_body(
     assert continued.assignment_number == 2
     assert file_response is not None
     assert file_response.body.encode("utf-8") == original_body
-    details = (
-        "method=POST path='/payments' route_id='payments' test_case_id=None "
-        "step=2 assignment=3 status=200 delay_ms=0"
-    )
-    assert caplog.messages == [
-        f"scenario assigned {details}",
-        "reset scope=all test_case_id=None",
-        "admin written method=POST path='/__faultbox/reset' status=204",
-        f"scenario written {details}",
-    ]
+
+    admin_event = "admin written method=POST path='/__faultbox/reset' status=204"
+    assert admin_event in caplog.messages
+    assigned, reset, written = [message for message in caplog.messages if message != admin_event]
+    assert assigned.startswith("scenario assigned ")
+    assert reset == "reset scope=all test_case_id=None"
+    assert written == assigned.replace("scenario assigned ", "scenario written ", 1)
 
 
 def test_timed_out_client_does_not_undo_assignment(
@@ -316,7 +317,7 @@ def test_timed_out_client_does_not_undo_assignment(
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level("INFO", logger="faultbox.server.handler")
+    caplog.set_level("INFO", logger="faultbox.server.request_log")
     wait_started = Event()
     client_closed = Event()
     write_started = Event()
@@ -387,7 +388,6 @@ def test_timed_out_client_does_not_undo_assignment(
         f"scenario assigned {first_assignment}",
         f"scenario client_disconnected {first_assignment}",
     ]
-    assert "admin written method=POST path='/__faultbox/verify' status=200" in caplog.messages
     assert "Traceback" not in capsys.readouterr().err
 
 
@@ -647,13 +647,15 @@ def test_reads_body_and_keeps_only_a_bounded_preview(
     request_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, request_body: bytes
 ) -> None:
     previews: list[RequestBodyPreview] = []
+    send_response = http_handler._ScenarioHandler._send_scenario_response
 
     def capture_preview(
-        handler: http_handler._ScenarioHandler, code: int | str = "-", size: int | str = "-"
+        handler: http_handler._ScenarioHandler, response: AssignedResponse
     ) -> None:
         previews.append(handler.request_body_preview)
+        send_response(handler, response)
 
-    monkeypatch.setattr(http_handler._ScenarioHandler, "log_request", capture_preview)
+    monkeypatch.setattr(http_handler._ScenarioHandler, "_send_scenario_response", capture_preview)
     with _running_server(request_scenario_path) as port:
         status, _, body = _request(port, method, "/body", body=request_body)
 

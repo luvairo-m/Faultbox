@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
-from logging import getLogger
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,37 +20,29 @@ from faultbox.server.request_body import (
     RequestBodyError,
     read_request_body,
 )
+from faultbox.server.request_log import log_request_event
 
 
 if TYPE_CHECKING:
     from faultbox.server.listener import _LocalHTTPServer
 
 
-logger = getLogger(__name__)
+CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
 class _ScenarioHandler(BaseHTTPRequestHandler):
     server: _LocalHTTPServer
     timeout = 5.0
     _request_path: str | None = None
-    _response_status: int | str | None = None
-    _assigned_response: AssignedResponse | None = None
 
-    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
-        # Стандартный обработчик вызывает этот метод до записи в сокет.
-        self._response_status = code
-
-        if self._request_path is None:
-            logger.info("http rejected status=%s", code)
-
-    def log_error(self, format: str, *args: object) -> None:
-        """Скрыть сообщения, которые могут содержать исходную строку запроса."""
+    def log_message(self, format: str, *args: object) -> None:
+        """Скрыть стандартные сообщения, которые могут содержать query."""
 
     def handle(self) -> None:
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # Разрыв соединения не отменяет назначение шага.
+        except CLIENT_DISCONNECT_ERRORS:
+            # Соединение может закрыться ещё во время чтения запроса.
             return
 
     def _handle_request(self) -> None:
@@ -66,47 +58,42 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             return
 
         self._request_path = path
-        is_control = path.startswith(CONTROL_PREFIX)
 
+        if path.startswith(CONTROL_PREFIX):
+            self._handle_control_request(path, query)
+        else:
+            self._handle_scenario_request(path, query)
+
+    do_GET = _handle_request
+    do_POST = _handle_request
+
+    @contextmanager
+    def _log_response_write(
+        self, status: int, response: AssignedResponse | None = None
+    ) -> Iterator[None]:
         try:
-            if is_control:
-                self._handle_control_request(path, query)
-            else:
-                self._handle_scenario_request(path, query)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            yield
+        except CLIENT_DISCONNECT_ERRORS:
             event = "client_disconnected"
         except TimeoutError:
             event = "write_timeout"
         else:
-            event = "interrupted" if self._response_status is None else "written"
+            event = "written"
 
-        if is_control:
-            logger.info(
-                "admin %s method=%s path=%r status=%s",
-                event, self.command, path, self._response_status,
-            )
-        else:
-            self._log_scenario_event(event, path)
+        self._log_request_event(event, status, response)
 
-    def _log_scenario_event(self, event: str, path: str) -> None:
-        response = self._assigned_response
-
-        if response is None:
-            logger.info(
-                "scenario %s method=%s path=%r status=%s",
-                event, self.command, path, self._response_status,
-            )
-            return
-
-        logger.info(
-            "scenario %s method=%s path=%r route_id=%r test_case_id=%r "
-            "step=%s assignment=%s status=%s delay_ms=%s",
-            event, self.command, path, response.route_id, response.test_case_id,
-            response.step_number, response.assignment_number, response.status, response.delay_ms,
+    def _log_request_event(
+        self, event: str, status: int, response: AssignedResponse | None = None
+    ) -> None:
+        log_request_event(
+            event, status, method=self.command, path=self._request_path, response=response
         )
 
-    do_GET = _handle_request
-    do_POST = _handle_request
+    def send_error(
+        self, code: int, message: str | None = None, explain: str | None = None
+    ) -> None:
+        with self._log_response_write(code):
+            super().send_error(code, message, explain)
 
     @staticmethod
     def _split_request_target(target: str) -> tuple[str, str]:
@@ -164,21 +151,22 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
     def _send_control_response(self, response: ControlResponse) -> None:
         body = None if response.payload is None else json.dumps(response.payload).encode("utf-8")
 
-        self.send_response(response.status)
+        with self._log_response_write(response.status):
+            self.send_response(response.status)
 
-        if body is not None:
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
 
-        self.send_header("Connection", "close")
+            self.send_header("Connection", "close")
 
-        if response.status == HTTPStatus.METHOD_NOT_ALLOWED:
-            self.send_header("Allow", "POST")
+            if response.status == HTTPStatus.METHOD_NOT_ALLOWED:
+                self.send_header("Allow", "POST")
 
-        self.end_headers()
+            self.end_headers()
 
-        if body is not None:
-            self.wfile.write(body)
+            if body is not None:
+                self.wfile.write(body)
 
     def _handle_scenario_request(self, path: str, query: str) -> None:
         preview = self._read_body(self.send_error)
@@ -204,13 +192,14 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
 
-        self._assigned_response = response
-        self._log_scenario_event("assigned", path)
+        self._log_request_event("assigned", response.status, response)
 
         if self.server.delay_interrupted(response.delay_ms):
+            self._log_request_event("interrupted", response.status, response)
             return
 
-        self._send_scenario_response(response)
+        with self._log_response_write(response.status, response):
+            self._send_scenario_response(response)
 
     @staticmethod
     def _decode_request_header(value: str) -> str:
@@ -223,7 +212,6 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
     def _send_scenario_response(self, response: AssignedResponse) -> None:
         body = response.body.encode("utf-8")
 
-        self.log_request(response.status)
         self.send_response_only(response.status)
 
         if not any(name.lower() == "date" for name in response.headers):
