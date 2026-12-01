@@ -271,7 +271,6 @@ def test_new_engine_starts_over_and_preserves_configuration() -> None:
         headers={"Retry-After": "1"},
         body="retry",
         delay_ms=150,
-        test_case_id="A",
     )
     response = engine.next_response(request)
 

@@ -6,7 +6,6 @@ import json
 from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
-from logging import getLogger
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,25 +25,9 @@ if TYPE_CHECKING:
     from faultbox.server.listener import _LocalHTTPServer
 
 
-logger = getLogger(__name__)
-
-
 class _ScenarioHandler(BaseHTTPRequestHandler):
     server: _LocalHTTPServer
     timeout = 5.0
-    _request_path: str | None = None
-    _response_status: int | str | None = None
-    _assigned_response: AssignedResponse | None = None
-
-    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
-        # Стандартный обработчик вызывает этот метод до записи в сокет.
-        self._response_status = code
-
-        if self._request_path is None:
-            logger.info("http rejected status=%s", code)
-
-    def log_error(self, format: str, *args: object) -> None:
-        """Скрыть сообщения, которые могут содержать исходную строку запроса."""
 
     def handle(self) -> None:
         try:
@@ -65,45 +48,11 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.BAD_REQUEST, "Invalid request target")
             return
 
-        self._request_path = path
-        is_control = path.startswith(CONTROL_PREFIX)
-
-        try:
-            if is_control:
-                self._handle_control_request(path, query)
-            else:
-                self._handle_scenario_request(path, query)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            event = "client_disconnected"
-        except TimeoutError:
-            event = "write_timeout"
-        else:
-            event = "interrupted" if self._response_status is None else "written"
-
-        if is_control:
-            logger.info(
-                "admin %s method=%s path=%r status=%s",
-                event, self.command, path, self._response_status,
-            )
-        else:
-            self._log_scenario_event(event, path)
-
-    def _log_scenario_event(self, event: str, path: str) -> None:
-        response = self._assigned_response
-
-        if response is None:
-            logger.info(
-                "scenario %s method=%s path=%r status=%s",
-                event, self.command, path, self._response_status,
-            )
+        if path.startswith(CONTROL_PREFIX):
+            self._handle_control_request(path, query)
             return
 
-        logger.info(
-            "scenario %s method=%s path=%r route_id=%r test_case_id=%r "
-            "step=%s assignment=%s status=%s delay_ms=%s",
-            event, self.command, path, response.route_id, response.test_case_id,
-            response.step_number, response.assignment_number, response.status, response.delay_ms,
-        )
+        self._handle_scenario_request(path, query)
 
     do_GET = _handle_request
     do_POST = _handle_request
@@ -203,9 +152,6 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         if response is None:
             self.send_error(HTTPStatus.NOT_FOUND)
             return
-
-        self._assigned_response = response
-        self._log_scenario_event("assigned", path)
 
         if self.server.delay_interrupted(response.delay_ms):
             return

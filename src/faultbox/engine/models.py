@@ -27,4 +27,3 @@ class AssignedResponse:
     headers: dict[str, str]
     body: str
     delay_ms: int
-    test_case_id: str | None = None
