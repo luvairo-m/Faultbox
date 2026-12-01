@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 
 from faultbox.commands.check import check_scenario, configure_check_parser
 from faultbox.commands.reset import configure_reset_parser, reset_state
@@ -19,6 +20,7 @@ def main() -> int:
         return check_scenario(arguments.scenario)
 
     if arguments.command == "run":
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
         return run_scenario(arguments.scenario, arguments.port)
 
     if arguments.command == "reset":
