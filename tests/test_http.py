@@ -147,6 +147,37 @@ def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_pat
                     assert headers["Content-Type"] == "application/json; charset=utf-8"
 
 
+def test_request_log_shows_selected_route_without_request_data(
+    readme_scenario_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="faultbox.server.handler")
+
+    with _running_server(readme_scenario_path) as port:
+        status, _, _ = _request(
+            port,
+            "GET",
+            "/users?role=admin&token=query-marker",
+            headers={
+                "X-Client": "backend",
+                "X-Test-Case-ID": "  case-a  ",
+                "Authorization": "Bearer header-marker",
+            },
+            body=b"body-marker",
+        )
+        missing, _, _ = _request(port, "GET", "/missing?token=query-marker")
+
+    assert (status, missing) == (200, 404)
+    details = (
+        "method=GET path='/users' route_id='users-admin' test_case_id='case-a' "
+        "step=1 assignment=1 status=200 delay_ms=0"
+    )
+    assert caplog.messages == [
+        f"scenario assigned {details}",
+        f"scenario written {details}",
+        "scenario written method=GET path='/missing' status=404",
+    ]
+
+
 @pytest.mark.parametrize(
     ("method", "target", "content_type", "payload", "status", "error"),
     [
@@ -224,8 +255,9 @@ def test_other_requests_finish_while_first_step_is_delayed(
 
 
 def test_reset_preserves_in_flight_response_and_loaded_body(
-    readme_scenario_path: Path, monkeypatch: pytest.MonkeyPatch
+    readme_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level("INFO", logger="faultbox")
     payment_file = readme_scenario_path.parent / "responses" / "payment.json"
     original_body = payment_file.read_bytes()
     engine = ScenarioEngine(load_scenario(readme_scenario_path))
@@ -267,11 +299,24 @@ def test_reset_preserves_in_flight_response_and_loaded_body(
     assert continued.assignment_number == 2
     assert file_response is not None
     assert file_response.body.encode("utf-8") == original_body
+    details = (
+        "method=POST path='/payments' route_id='payments' test_case_id=None "
+        "step=2 assignment=3 status=200 delay_ms=0"
+    )
+    assert caplog.messages == [
+        f"scenario assigned {details}",
+        "reset scope=all test_case_id=None",
+        "admin written method=POST path='/__faultbox/reset' status=204",
+        f"scenario written {details}",
+    ]
 
 
 def test_timed_out_client_does_not_undo_assignment(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level("INFO", logger="faultbox.server.handler")
     wait_started = Event()
     client_closed = Event()
     write_started = Event()
@@ -284,6 +329,11 @@ def test_timed_out_client_does_not_undo_assignment(
             return False
 
     send_response = http_handler._ScenarioHandler._send_scenario_response
+
+    first_assignment = (
+        "method=GET path='/slow' route_id='slow' test_case_id=None "
+        "step=1 assignment=1 status=200 delay_ms=3000"
+    )
 
     def send_with_disconnect(
         handler: http_handler._ScenarioHandler, response: AssignedResponse
@@ -315,6 +365,7 @@ def test_timed_out_client_does_not_undo_assignment(
             with create_connection((HOST, port), timeout=2) as client:
                 client.sendall(b"GET /slow HTTP/1.0\r\n\r\n")
                 assert wait_started.wait(timeout=2)
+                assert caplog.messages == [f"scenario assigned {first_assignment}"]
                 assert read_count(port) == 1
                 client.settimeout(0.1)
 
@@ -329,6 +380,14 @@ def test_timed_out_client_does_not_undo_assignment(
 
     assert (status, body) == (200, b"Next response")
     assert assignment_numbers == [1, 2]
+    first_request_events = [
+        message for message in caplog.messages if message.endswith(first_assignment)
+    ]
+    assert first_request_events == [
+        f"scenario assigned {first_assignment}",
+        f"scenario client_disconnected {first_assignment}",
+    ]
+    assert "admin written method=POST path='/__faultbox/verify' status=200" in caplog.messages
     assert "Traceback" not in capsys.readouterr().err
 
 

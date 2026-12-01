@@ -71,6 +71,7 @@ class ScenarioEngine:
             headers=step.headers.copy(),
             body=body,
             delay_ms=step.delay_ms,
+            test_case_id=test_case_id,
         )
 
     def count_assignments(self, route_id: str, test_case_id: str | None = None) -> int | None:
