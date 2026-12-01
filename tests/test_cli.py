@@ -233,6 +233,7 @@ def test_run_shows_help() -> None:
     assert "scenario" in result.stdout
     assert "--port" in result.stdout
     assert "8080" in result.stdout
+    assert "--verbose" in result.stdout
     assert result.stderr == ""
 
 

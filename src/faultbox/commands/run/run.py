@@ -13,7 +13,7 @@ from faultbox.scenario import ScenarioError, load_scenario
 from faultbox.server import HOST, create_server
 
 
-def run_scenario(path: Path, port: int) -> int:
+def run_scenario(path: Path, port: int, *, verbose: bool = False) -> int:
     """Проверить сценарий и запустить сервер до остановки."""
     try:
         scenario = load_scenario(path)
@@ -21,12 +21,12 @@ def run_scenario(path: Path, port: int) -> int:
         print(f"faultbox: {error}", file=sys.stderr)
         return 1
 
-    return _serve_locally(port, ScenarioEngine(scenario))
+    return _serve_locally(port, ScenarioEngine(scenario), verbose=verbose)
 
 
-def _serve_locally(port: int, engine: ScenarioEngine) -> int:
+def _serve_locally(port: int, engine: ScenarioEngine, *, verbose: bool) -> int:
     try:
-        server = create_server(port, engine)
+        server = create_server(port, engine, verbose=verbose)
     except OSError as error:
         detail = "port is already in use" if error.errno == errno.EADDRINUSE else str(error)
         print(f"faultbox: cannot listen on {HOST}:{port}: {detail}", file=sys.stderr)

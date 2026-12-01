@@ -10,7 +10,7 @@ import pytest
 
 from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
 from faultbox.scenario import load_scenario
-from faultbox.server import HOST, RequestBodyPreview, create_server
+from faultbox.server import HOST, create_server
 from faultbox.server import handler as http_handler
 from faultbox.server import listener as http_listener
 from faultbox.server import request_body
@@ -19,13 +19,13 @@ from faultbox.server import request_body
 DELAY_SCENARIO = Path(__file__).resolve().parents[1] / "examples" / "delay.toml"
 
 
-def _running_server(scenario_path: Path) -> AbstractContextManager[int]:
-    return _serve_engine(ScenarioEngine(load_scenario(scenario_path)))
+def _running_server(scenario_path: Path, *, verbose: bool = False) -> AbstractContextManager[int]:
+    return _serve_engine(ScenarioEngine(load_scenario(scenario_path)), verbose=verbose)
 
 
 @contextmanager
-def _serve_engine(engine: ScenarioEngine) -> Iterator[int]:
-    with create_server(0, engine) as server:
+def _serve_engine(engine: ScenarioEngine, *, verbose: bool = False) -> Iterator[int]:
+    with create_server(0, engine, verbose=verbose) as server:
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         worker.start()
         try:
@@ -180,6 +180,74 @@ def test_request_log_shows_selected_route_without_request_data(
         "http written status=505",
     ]
     assert sorted(caplog.messages) == sorted(expected_messages)
+
+
+@pytest.mark.parametrize(
+    ("method", "request_body", "logged_body"),
+    [
+        ("GET", '{\n  "message": "Привет"\n}'.encode("utf-8"), repr('{\n  "message": "Привет"\n}')),
+        ("POST", b"\xff\x00\x1b", "b'\\xff\\x00\\x1b'"),
+        ("POST", b"x" * 4096, repr("x" * 4096)),
+        ("POST", b"x" * 1048576, repr("x" * 4096) + " [truncated]"),
+        ("POST", b"x" * 4095 + "é".encode("utf-8"), repr(b"x" * 4095 + b"\xc3") + " [truncated]"),
+    ],
+    ids=["utf8-json", "binary", "preview-limit", "body-limit", "split-utf8"],
+)
+def test_verbose_logs_body_without_affecting_scenario_response(
+    request_scenario_path: Path, caplog: pytest.LogCaptureFixture,
+    method: str, request_body: bytes, logged_body: str,
+) -> None:
+    caplog.set_level("INFO", logger="faultbox.server.request_log")
+
+    with _running_server(request_scenario_path, verbose=True) as port:
+        status, _, body = _request(port, method, "/body", body=request_body)
+
+    assert (status, body) == (201, b"first")
+    details = [message for message in caplog.messages if message.startswith("request verbose ")]
+    assert len(details) == 1
+    assert details[0].endswith(f" body={logged_body}")
+
+
+def test_verbose_logs_query_and_masks_sensitive_headers(
+    readme_scenario_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="faultbox.server.request_log")
+    sensitive = ["aUtHoRiZaTiOn", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-API-Key"]
+    headers = {name: "header-marker" for name in sensitive}
+    headers["X-Client"] = "backend"
+
+    with _running_server(readme_scenario_path, verbose=True) as port:
+        status, _, body = _request(
+            port, "GET", "/users?role=guest&role=%61dmin&blank=", headers=headers
+        )
+
+    assert (status, body) == (200, b'{"role":"admin","permissions":["read","write"]}')
+    details = [message for message in caplog.messages if message.startswith("request verbose ")]
+    assert len(details) == 1
+    assert "method=GET path='/users'" in details[0]
+    assert "query={'role': ['guest', 'admin'], 'blank': ['']} body=''" in details[0]
+    assert "('X-Client', 'backend')" in details[0]
+    assert "header-marker" not in caplog.text
+    for name in sensitive:
+        assert f"({name!r}, '[redacted]')" in details[0]
+
+
+def test_verbose_limits_body_logged_for_control_request(
+    request_scenario_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="faultbox.server.request_log")
+    prefix = b" " * 4096
+
+    with _running_server(request_scenario_path, verbose=True) as port:
+        status, _, _ = _request(
+            port, "POST", "/__faultbox/reset",
+            headers={"Content-Type": "application/json"}, body=prefix + b"{}",
+        )
+
+    assert status == 204
+    details = [message for message in caplog.messages if message.startswith("request verbose ")]
+    assert len(details) == 1
+    assert details[0].endswith(f" body={prefix.decode()!r} [truncated]")
 
 
 @pytest.mark.parametrize(
@@ -631,45 +699,14 @@ def test_rejects_unsupported_body_framing_before_reading_or_assigning(
     assert (status, body) == (201, b"first")
 
 
-@pytest.mark.parametrize(
-    ("method", "request_body"),
-    [
-        ("POST", b""),
-        ("GET", "Кириллица 🌍".encode("utf-8")),
-        ("POST", b"\x00\xff\xfe"),
-        ("POST", b"x" * 4096),
-        ("POST", b"x" * 4095 + "🌍".encode("utf-8")),
-        ("POST", b"x" * 1048576),
-    ],
-    ids=["empty", "unicode", "binary", "preview-limit", "split-unicode", "body-limit"],
-)
-def test_reads_body_and_keeps_only_a_bounded_preview(
-    request_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, request_body: bytes
-) -> None:
-    previews: list[RequestBodyPreview] = []
-    send_response = http_handler._ScenarioHandler._send_scenario_response
-
-    def capture_preview(
-        handler: http_handler._ScenarioHandler, response: AssignedResponse
-    ) -> None:
-        previews.append(handler.request_body_preview)
-        send_response(handler, response)
-
-    monkeypatch.setattr(http_handler._ScenarioHandler, "_send_scenario_response", capture_preview)
-    with _running_server(request_scenario_path) as port:
-        status, _, body = _request(port, method, "/body", body=request_body)
-
-    assert (status, body) == (201, b"first")
-    assert len(previews) == 1
-    assert previews[0].data == request_body[:4096]
-    assert previews[0].truncated == (len(request_body) > 4096)
-
-
 @pytest.mark.parametrize("failure", ["timeout", "early-eof", "deadline"])
 def test_incomplete_body_does_not_consume_a_step(
-    request_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+    request_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    failure: str,
 ) -> None:
+    caplog.set_level("INFO", logger="faultbox.server.request_log")
     monkeypatch.setattr(http_handler._ScenarioHandler, "timeout", 0.1)
+
     if failure == "deadline":
         # Общий тайм-аут действует, даже если данные продолжают поступать.
         read_times = iter([0.0, 0.0, 1.0])
@@ -678,7 +715,7 @@ def test_incomplete_body_does_not_consume_a_step(
     request = b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4097\r\n\r\n"
     request += b"x" * 4096
     end_body = failure == "early-eof"
-    with _running_server(request_scenario_path) as port:
+    with _running_server(request_scenario_path, verbose=True) as port:
         response = _raw_request(port, request, end_body=end_body)
         status, _, body = _request(port, "POST", "/body")
 
@@ -686,6 +723,7 @@ def test_incomplete_body_does_not_consume_a_step(
     message = b"Incomplete request body" if end_body else b"Timed out reading request body"
     assert message in response
     assert (status, body) == (201, b"first")
+    assert sum(line.endswith(" body=<unavailable>") for line in caplog.messages) == 1
 
 
 @pytest.mark.parametrize("method", ["PUT", "HEAD"])

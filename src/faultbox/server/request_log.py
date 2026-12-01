@@ -6,9 +6,12 @@ from logging import getLogger
 
 from faultbox.constants import CONTROL_PREFIX
 from faultbox.engine import AssignedResponse
+from faultbox.server.models import RequestBodyPreview
+from faultbox.server.request_body import BODY_PREVIEW_BYTES
 
 
 logger = getLogger(__name__)
+SENSITIVE_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
 
 
 def log_request_event(
@@ -37,3 +40,37 @@ def log_request_event(
         event, method, path, response.route_id, response.test_case_id,
         response.step_number, response.assignment_number, status, response.delay_ms,
     )
+
+
+def log_request_details(
+    method: str,
+    path: str,
+    headers: list[tuple[str, str]],
+    query: dict[str, list[str]],
+    preview: RequestBodyPreview | None,
+) -> None:
+    """Записать входящие данные с маскировкой чувствительных заголовков."""
+    visible_headers = [
+        (name, "[redacted]" if name.lower() in SENSITIVE_HEADERS else value)
+        for name, value in headers
+    ]
+    body = "<unavailable>" if preview is None else _format_body(preview)
+    logger.info(
+        "request verbose method=%s path=%r headers=%r query=%r body=%s",
+        method, path, visible_headers, query, body,
+    )
+
+
+def _format_body(preview: RequestBodyPreview) -> str:
+    # У команд управления адаптер хранит всё тело для разбора JSON.
+    data = preview.data[:BODY_PREVIEW_BYTES]
+
+    try:
+        body = repr(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        body = repr(data)
+
+    if preview.truncated or len(data) < len(preview.data):
+        return f"{body} [truncated]"
+
+    return body
