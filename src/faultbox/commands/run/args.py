@@ -12,7 +12,10 @@ def configure_run_parser(parser: argparse.ArgumentParser) -> None:
     """Добавить путь к сценарию и параметры запуска."""
     parser.add_argument("scenario", type=Path, help="Path to the TOML scenario.")
     parser.add_argument(
-        "--port", type=_parse_port, default=DEFAULT_PORT, help="Port (default: %(default)s)."
+        "--port",
+        type=_parse_port,
+        default=DEFAULT_PORT,
+        help="Port from 1 to 65535 (default: %(default)s).",
     )
     parser.add_argument(
         "--verbose",

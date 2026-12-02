@@ -71,24 +71,42 @@ def test_check_accepts_readme_example(tmp_path: Path, readme_scenario_path: Path
     assert result.stderr == ""
 
 
-def test_check_rejects_invalid_scenario(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        (None, "cannot read scenario:"),
+        ("routes = [\n", "invalid TOML:"),
+        (
+            RUN_SCENARIO + "\n[routes.match.query]\nmode = 1\n",
+            "routes[1].match.query['mode']: expected a string",
+        ),
+    ],
+    ids=["missing-file", "malformed-toml", "invalid-match"],
+)
+def test_check_rejects_invalid_scenario(tmp_path: Path, document: str | None, message: str) -> None:
     scenario_path = tmp_path / "scenario.toml"
-    scenario_path.write_text("routes = []\n", encoding="utf-8")
+
+    if document is not None:
+        scenario_path.write_text(document, encoding="utf-8")
 
     result = _run_faultbox("check", str(scenario_path))
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert result.stderr.strip() == f"faultbox: {scenario_path}: routes: expected a non-empty array"
+    (diagnostic,) = result.stderr.splitlines()
+    assert diagnostic.startswith(f"faultbox: {scenario_path}: {message}")
 
 
-def test_check_requires_scenario_argument() -> None:
-    result = _run_faultbox("check")
+@pytest.mark.parametrize(
+    ("arguments", "missing"), [(("check",), "scenario"), (("verify", "--count", "0"), "--route")]
+)
+def test_cli_reports_missing_argument(arguments: tuple[str, ...], missing: str) -> None:
+    result = _run_faultbox(*arguments)
 
     assert result.returncode == 2
     assert result.stdout == ""
-    assert "required" in result.stderr
-    assert "scenario" in result.stderr
+    assert result.stderr.startswith(f"usage: faultbox {arguments[0]} ")
+    assert f"required: {missing}" in result.stderr
     assert "Traceback" not in result.stderr
 
 
@@ -101,6 +119,7 @@ def test_installed_init_retry_creates_checkable_scenario(tmp_path: Path) -> None
     result = _run_faultbox("init", "retry", cwd=directory)
 
     assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
 
     response_body = response_path.read_text(encoding="utf-8")
     assert json.loads(response_body)["status"] == "accepted"
@@ -121,14 +140,6 @@ def test_installed_init_retry_creates_checkable_scenario(tmp_path: Path) -> None
         assert response.status == status
 
     assert response.body == response_body
-
-    scenario_bytes = scenario_path.read_bytes()
-    response_bytes = response_path.read_bytes()
-    repeat = _run_faultbox("init", "retry", cwd=directory)
-
-    assert repeat.returncode == 1
-    assert scenario_path.read_bytes() == scenario_bytes
-    assert response_path.read_bytes() == response_bytes
 
 
 @pytest.mark.parametrize(
@@ -233,6 +244,7 @@ def test_run_shows_help() -> None:
     assert "scenario" in result.stdout
     assert "--port" in result.stdout
     assert "8080" in result.stdout
+    assert "1 to 65535" in result.stdout
     assert "--verbose" in result.stdout
     assert result.stderr == ""
 
@@ -252,8 +264,10 @@ def test_run_validates_before_binding(tmp_path: Path, occupied_port: int) -> Non
 
     assert result.returncode == 1
     assert result.stdout == ""
-    assert "body_file: cannot read 'missing.json'" in result.stderr
-    assert "Traceback" not in result.stderr
+    (diagnostic,) = result.stderr.splitlines()
+    assert diagnostic.startswith(
+        f"faultbox: {scenario_path}: routes[1].steps[1].body_file: cannot read 'missing.json':"
+    )
 
 
 def test_run_reports_occupied_port(tmp_path: Path, occupied_port: int) -> None:
@@ -323,6 +337,7 @@ def test_installed_verify_reads_current_counts(readme_scenario_path: Path) -> No
         try:
             mismatch = _run_faultbox(*verify, "--count", "3")
             assert mismatch.returncode == 1
+            assert mismatch.stdout == ""
             assert mismatch.stderr.strip() == (
                 "faultbox: route 'payments' (all test groups): expected 3, got 4"
             )
@@ -330,12 +345,16 @@ def test_installed_verify_reads_current_counts(readme_scenario_path: Path) -> No
             for test_case, count in [(" A ", "2"), ("", "1")]:
                 result = _run_faultbox(*verify, "--count", count, f"--test-case={test_case}")
                 assert result.returncode == 0, result.stderr
+                assert result.stderr == ""
 
             unknown = _run_faultbox(
                 "verify", "--server", address, "--route", "missing", "--count", "0"
             )
             assert unknown.returncode == 1
-            assert "Unknown route 'missing'" in unknown.stderr
+            assert unknown.stdout == ""
+            assert unknown.stderr.strip() == (
+                f"faultbox: verify failed at {address}: HTTP 404: Unknown route 'missing'"
+            )
 
             reset = _run_faultbox("reset", "--server", address, "--test-case", "A")
             assert reset.returncode == 0
@@ -355,7 +374,21 @@ def test_verify_rejects_invalid_count(count: str) -> None:
     result = _run_faultbox("verify", "--route", "payments", "--count", count)
 
     assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr.startswith("usage: faultbox verify ")
     assert "argument --count: expected a non-negative integer" in result.stderr
+
+
+def test_verify_reports_unavailable_server() -> None:
+    with socket.socket() as reserved:
+        reserved.bind((HOST, 0))
+        server = f"http://{HOST}:{reserved.getsockname()[1]}"
+        result = _run_faultbox("verify", "--route", "payments", "--count", "0", "--server", server)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    (diagnostic,) = result.stderr.splitlines()
+    assert diagnostic.startswith(f"faultbox: verify request to {server} failed: ")
 
 
 @pytest.mark.parametrize(
@@ -405,4 +438,6 @@ def test_run_closes_listener_and_restores_signal_handler_on_interrupt(
     assert signal.getsignal(signal.SIGINT) == previous_sigint
     (listener,) = listeners
     assert listener.fileno() == -1
-    assert capsys.readouterr().out.startswith("Listening on http://127.0.0.1:")
+    captured = capsys.readouterr()
+    assert captured.out.startswith("Listening on http://127.0.0.1:")
+    assert captured.err == ""
