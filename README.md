@@ -322,16 +322,6 @@ scenario.toml: routes[1].steps[1].body: status 204 requires an empty body
 Если `serve_forever()` запущен в фоне, перед выходом из блока нужно остановить
 цикл вызовом `shutdown()` из другого потока: этот метод ждёт завершения цикла.
 
-Для проверки задержки запустите `faultbox run examples/delay.toml` и выполните в другом терминале:
-
-```sh
-curl --max-time 1 http://127.0.0.1:8080/slow
-curl http://127.0.0.1:8080/fast
-curl http://127.0.0.1:8080/slow
-```
-
-Первый запрос завершится по тайм-ауту через секунду: у первого шага задержка 3000 мс. Второй получит `Ready`, а третий – `Next response` без задержки. В Windows PowerShell используйте `curl.exe`.
-
 `faultbox reset [--server URL] [--test-case ID]` отправляет управляющий `POST /__faultbox/reset` уже запущенному серверу. Адрес по умолчанию – `http://127.0.0.1:8080`. Если сервер запущен на другом порту, укажите его базовый HTTP-адрес через `--server`, например `http://127.0.0.1:9000`. Служебные обращения не участвуют в выборе маршрутов и не учитываются в счётчиках сценария.
 
 При успехе `reset` выводит `Scenario state reset.`. Тайм-аут сетевых операций `reset` и `verify` составляет 2 секунды.
@@ -349,15 +339,6 @@ curl http://127.0.0.1:8080/slow
 | `faultbox reset --test-case retry-a` | Сбросить только группу `retry-a` на сервере по умолчанию. |
 | `faultbox verify --route payments --count 3 --test-case retry-a` | Проверить ровно три обращения к `payments` в группе `retry-a` на сервере по умолчанию. |
 
-Типичный порядок работы:
-
-1. Создать пример через `faultbox init retry` и при необходимости изменить сценарий.
-2. Выполнить `faultbox check scenario.toml`.
-3. В отдельном терминале запустить `faultbox run scenario.toml --verbose`.
-4. Направить тестируемый бэкенд на `http://127.0.0.1:8080`, передавая `X-Test-Case-ID: retry-a` при обращениях к Faultbox.
-5. Выполнить тест и проверить обращения через `faultbox verify --route payments --count 3 --test-case retry-a`.
-6. Перед повторным прогоном выполнить `faultbox reset --test-case retry-a`.
-
 Коды завершения CLI:
 
 | Код | Когда возвращается |
@@ -369,6 +350,81 @@ curl http://127.0.0.1:8080/slow
 При несовпадении `verify` выводит ID маршрута, ожидаемое и фактическое число обращений. При ошибке связи `reset` и `verify` сообщают адрес сервера и причину сбоя.
 
 HTTP 500 из сценария получает клиент, а `run` продолжает обслуживать запросы. Записи о таких ответах в stderr относятся к журналу запросов.
+
+## Сквозная демонстрация
+
+Откройте два терминала в корне репозитория после [локальной установки](#локальная-установка). В обоих активируйте окружение, чтобы были доступны `python` и `faultbox`. В PowerShell для активации выполните `.\.venv\Scripts\Activate.ps1`.
+
+### Повторы, проверка и сброс группы
+
+В серверном терминале создайте новый каталог для шаблона. Если `demo-retry` уже существует, подставьте свободное имя в `mkdir` и `cd`. Запускайте сервер после успешных `init` и `check`.
+
+```sh
+mkdir demo-retry
+cd demo-retry
+faultbox init retry
+faultbox check scenario.toml
+faultbox run scenario.toml --port 8080 --verbose
+```
+
+`init retry` создаёт `scenario.toml` и `responses/payment.json`. Успешный ответ берёт JSON из этого файла через `body_file`. Когда сервер сообщит, что слушает порт 8080, запустите [пример клиента](examples/demo_client.py) из корня репозитория во втором терминале.
+
+```sh
+python examples/demo_client.py retry --test-case retry-a
+faultbox verify --route payments --count 3 --test-case retry-a
+python examples/demo_client.py retry --test-case retry-b
+faultbox reset --test-case retry-a
+faultbox verify --route payments --count 0 --test-case retry-a
+faultbox verify --route payments --count 3 --test-case retry-b
+python examples/demo_client.py retry --test-case retry-a
+faultbox verify --route payments --count 3 --test-case retry-a
+```
+
+Каждый запуск в свежей или сброшенной группе выводит `500 → 500 → 200`, а на третьей попытке показывает JSON со статусом `accepted`. Повторы делает клиент. Он повторяет `POST /payments` только после HTTP 500, делает до трёх попыток и задаёт тайм-аут сокета в одну секунду. В журнале `--verbose` видны `X-Test-Case-ID` и тестовое тело POST. Сброс возвращает `retry-a` к первому шагу и сохраняет три обращения группы `retry-b`.
+
+Остановите сервер через Ctrl+C в его терминале и вернитесь в корень репозитория командой `cd ..`.
+
+### Тайм-аут чтения
+
+В серверном терминале из корня репозитория запустите [сценарий с задержкой](examples/delay.toml).
+
+```sh
+faultbox check examples/delay.toml
+faultbox run examples/delay.toml --port 8080 --verbose
+```
+
+Во втором терминале запустите клиент.
+
+```sh
+python examples/demo_client.py timeout --test-case timeout-a
+```
+
+Первый `GET /slow` в группе задержан на три секунды. Клиент ждёт одну секунду, пишет `timed out after 1 s` в stderr и завершается с ожидаемым кодом `1`. После этого проверьте число назначений.
+
+```sh
+faultbox verify --route slow --count 1 --test-case timeout-a
+```
+
+`verify` подтверждает одно назначение ответа. Следующий запрос в той же группе получил бы `Next response` сразу. После проверки остановите сервер через Ctrl+C.
+
+### Условия по заголовку и query-параметру
+
+В серверном терминале запустите [сценарий с условиями](examples/matching.toml).
+
+```sh
+faultbox check examples/matching.toml
+faultbox run examples/matching.toml --port 8080 --verbose
+```
+
+Во втором терминале отправьте три запроса. В PowerShell используйте `curl.exe` вместо `curl`.
+
+```sh
+curl --noproxy 127.0.0.1 -i -H "X-Client: backend" "http://127.0.0.1:8080/users?role=admin"
+curl --noproxy 127.0.0.1 -i "http://127.0.0.1:8080/users?role=admin"
+curl --noproxy 127.0.0.1 -i -H "X-Client: backend" "http://127.0.0.1:8080/users"
+```
+
+Первый запрос выполняет оба условия и получает `200` и `Admin access`. Каждый из остальных пропускает одно условие и получает `400` от `users-fallback`. В журнале виден выбранный маршрут. Остановите сервер через Ctrl+C.
 
 ## Локальная установка
 
