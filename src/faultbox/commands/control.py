@@ -19,7 +19,7 @@ def configure_server_argument(parser: argparse.ArgumentParser) -> None:
         type=_parse_server,
         default=f"http://{HOST}:{DEFAULT_PORT}",
         metavar="URL",
-        help="Server address (default: %(default)s).",
+        help="Base HTTP URL of the running Faultbox server (default: %(default)s).",
     )
 
 

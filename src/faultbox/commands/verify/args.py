@@ -15,7 +15,7 @@ def configure_verify_parser(parser: argparse.ArgumentParser) -> None:
         required=True,
         type=_parse_count,
         metavar="N",
-        help="Expected number of assignments.",
+        help="Expected number of assignments (non-negative integer).",
     )
     parser.add_argument("--test-case", metavar="ID", help="Count only this test group.")
     configure_server_argument(parser)
