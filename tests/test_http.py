@@ -1,13 +1,19 @@
 import json
+import subprocess
+import sys
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, closing, contextmanager
 from http.client import HTTPConnection, HTTPMessage
 from pathlib import Path
 from socket import SHUT_WR, create_connection, socket
 from threading import Event, Thread, current_thread
+from urllib.parse import urlsplit
 
 import pytest
 
+from faultbox.commands.init import init_scenario
+from faultbox.commands.reset import reset_state
+from faultbox.commands.verify import verify_count
 from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
 from faultbox.scenario import load_scenario
 from faultbox.server import HOST, create_server
@@ -16,7 +22,8 @@ from faultbox.server import listener as http_listener
 from faultbox.server import request_body
 
 
-DELAY_SCENARIO = Path(__file__).resolve().parents[1] / "examples" / "delay.toml"
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+DELAY_SCENARIO = EXAMPLES / "delay.toml"
 
 
 def _running_server(scenario_path: Path, *, verbose: bool = False) -> AbstractContextManager[int]:
@@ -58,6 +65,79 @@ def _raw_request(port: int, request: bytes, *, end_body: bool = False) -> bytes:
 
         with connection.makefile("rb") as stream:
             return stream.read()
+
+
+def _run_demo_client(port: int, mode: str, test_case: str) -> subprocess.CompletedProcess[str]:
+    script = EXAMPLES / "demo_client.py"
+
+    return subprocess.run(
+        [sys.executable, str(script), mode, "--port", str(port), "--test-case", test_case],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def test_demo_client_retries_and_can_repeat_after_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert init_scenario("retry") == 0
+
+    with _running_server(tmp_path / "scenario.toml") as port:
+        address = urlsplit(f"http://{HOST}:{port}")
+        for group in ("retry-a", "retry-b", "retry-a"):
+            result = _run_demo_client(port, "retry", group)
+            assert result.returncode == 0, result.stderr
+            first, second, third = result.stdout.splitlines()
+            assert first == "1/3 POST /payments: HTTP 500 Temporary failure"
+            assert second == "2/3 POST /payments: HTTP 500 Temporary failure"
+            response_prefix = "3/3 POST /payments: HTTP 200 "
+            assert third.startswith(response_prefix)
+            assert json.loads(third.removeprefix(response_prefix)) == {
+                "payment_id": "payment-001",
+                "status": "accepted",
+            }
+            assert verify_count(address, "payments", 3, group) == 0
+
+            if group == "retry-b":
+                assert reset_state(address, "retry-a") == 0
+                assert verify_count(address, "payments", 0, "retry-a") == 0
+                assert verify_count(address, "payments", 3, "retry-b") == 0
+
+
+@pytest.mark.parametrize(("status", "attempts"), [(500, 3), (400, 1)])
+def test_demo_client_stops_after_http_error(tmp_path: Path, status: int, attempts: int) -> None:
+    scenario = tmp_path / "scenario.toml"
+    scenario.write_text(
+        f"""\
+[[routes]]
+id = "payments"
+method = "POST"
+path = "/payments"
+
+[[routes.steps]]
+status = {status}
+""",
+        encoding="utf-8",
+    )
+
+    with _running_server(scenario) as port:
+        result = _run_demo_client(port, "retry", "retry-error")
+        assert result.returncode == 1
+
+        address = urlsplit(f"http://{HOST}:{port}")
+        assert verify_count(address, "payments", attempts, "retry-error") == 0
+
+
+def test_demo_client_times_out_after_one_request() -> None:
+    with _running_server(DELAY_SCENARIO) as port:
+        result = _run_demo_client(port, "timeout", "timeout-a")
+        assert result.returncode == 1
+        assert result.stderr.strip() == "1/1 GET /slow: timed out after 1 s"
+
+        address = urlsplit(f"http://{HOST}:{port}")
+        assert verify_count(address, "slow", 1, "timeout-a") == 0
 
 
 @pytest.fixture

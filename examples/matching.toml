@@ -1,0 +1,18 @@
+[[routes]]
+id = "users-admin"
+method = "GET"
+path = "/users"
+match = { headers = { "X-Client" = "backend" }, query = { role = "admin" } }
+
+[[routes.steps]]
+status = 200
+body = "Admin access"
+
+[[routes]]
+id = "users-fallback"
+method = "GET"
+path = "/users"
+
+[[routes.steps]]
+status = 400
+body = "Expected X-Client: backend and role=admin"
