@@ -3,11 +3,14 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import sysconfig
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
 from threading import Thread
+from time import monotonic, sleep
 from typing import TextIO
 
 import pytest
@@ -43,6 +46,43 @@ def _run_faultbox(*arguments: str, cwd: Path | None = None) -> subprocess.Comple
         text=True,
         timeout=10,
     )
+
+
+@contextmanager
+def _running_faultbox(directory: Path) -> Iterator[str]:
+    # ОС назначает свободный порт при запуске, без окна между поиском порта и bind.
+    entry_point = """\
+from faultbox.cli import main
+from faultbox.commands.run import args
+
+args.DEFAULT_PORT = 0
+raise SystemExit(main())
+"""
+    log_path = directory / "run.log"
+
+    with log_path.open("wb") as log:
+        server = subprocess.Popen(
+            [sys.executable, "-c", entry_point, "run", "scenario.toml"],
+            cwd=directory,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            deadline = monotonic() + 5
+            while server.poll() is None and monotonic() < deadline:
+                with log_path.open(encoding="utf-8") as output:
+                    line = output.readline()
+
+                if line.startswith("Listening on ") and line.endswith("\n"):
+                    yield line.strip().removeprefix("Listening on ")
+                    return
+
+                sleep(0.02)
+
+            pytest.fail(f"Faultbox did not start: {log_path.read_text(encoding='utf-8')}")
+        finally:
+            server.kill()
+            server.wait(timeout=5)
 
 
 @pytest.mark.parametrize("arguments", [(), ("--help",)], ids=["no-arguments", "help-option"])
@@ -110,36 +150,34 @@ def test_cli_reports_missing_argument(arguments: tuple[str, ...], missing: str) 
     assert "Traceback" not in result.stderr
 
 
-def test_installed_init_retry_creates_checkable_scenario(tmp_path: Path) -> None:
-    directory = tmp_path / "project"
-    directory.mkdir()
-    scenario_path = directory / "scenario.toml"
-    response_path = directory / "responses" / "payment.json"
+def test_cli_runs_and_resets_generated_retry_scenario(tmp_path: Path) -> None:
+    init = _run_faultbox("init", "retry", cwd=tmp_path)
+    assert init.returncode == 0, init.stderr
 
-    result = _run_faultbox("init", "retry", cwd=directory)
-
-    assert result.returncode == 0, result.stderr
-    assert result.stderr == ""
-
-    response_body = response_path.read_text(encoding="utf-8")
-    assert json.loads(response_body)["status"] == "accepted"
-
-    check = _run_faultbox("check", str(scenario_path.relative_to(tmp_path)), cwd=tmp_path)
+    check = _run_faultbox("check", "scenario.toml", cwd=tmp_path)
     assert check.returncode == 0, check.stderr
 
-    scenario = load_scenario(scenario_path)
-    (route,) = scenario.routes
-    assert (route.id, route.method, route.path) == ("payments", "POST", "/payments")
-    assert route.steps[-1].body_file == "responses/payment.json"
+    payment_body = (tmp_path / "responses" / "payment.json").read_bytes()
+    assert json.loads(payment_body)["status"] == "accepted"
 
-    engine = ScenarioEngine(scenario)
-    request = RequestContext("POST", "/payments")
-    for status in (500, 500, 200):
-        response = engine.next_response(request)
-        assert response is not None
-        assert response.status == status
+    expected_responses = [(500, b"Temporary failure"), (500, b"Temporary failure"), (200, payment_body)]
+    with _running_faultbox(tmp_path) as address:
+        with closing(HTTPConnection(address.removeprefix("http://"), timeout=2)) as connection:
+            for status, body in expected_responses:
+                connection.request("POST", "/payments", headers={"X-Test-Case-ID": "retry-a"})
+                with connection.getresponse() as response:
+                    assert (response.status, response.read()) == (status, body)
 
-    assert response.body == response_body
+        control = ("--server", address, "--test-case", "retry-a")
+        verify = ("verify", *control, "--route", "payments", "--count")
+        before = _run_faultbox(*verify, "3", cwd=tmp_path)
+        assert before.returncode == 0, before.stderr
+
+        reset = _run_faultbox("reset", *control, cwd=tmp_path)
+        assert reset.returncode == 0, reset.stderr
+
+        after = _run_faultbox(*verify, "0", cwd=tmp_path)
+        assert after.returncode == 0, after.stderr
 
 
 @pytest.mark.parametrize(
