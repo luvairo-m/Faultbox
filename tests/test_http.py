@@ -167,17 +167,18 @@ body = "next"
 
 
 @pytest.mark.parametrize(
-    ("target", "headers", "expected_status", "expected_body"),
+    ("target", "headers", "route_id", "expected_status", "expected_body"),
     [
         (
             "/users?role=guest&%72ole=%61dmin",
             {"x-cLiEnT": "backend"},
+            "users-admin",
             200,
             b'{"role":"admin","permissions":["read","write"]}',
         ),
-        ("/users?role=guest", {}, 200, b'{"role":"guest","permissions":["read"]}'),
-        ("/users?role=admin", {}, 400, b"Unsupported role or missing X-Client header"),
-        ("/users", {}, 400, b"Unsupported role or missing X-Client header"),
+        ("/users?role=guest", {}, "users-guest", 200, b'{"role":"guest","permissions":["read"]}'),
+        ("/users?role=admin", {}, "users-fallback", 400, b"Unsupported role or missing X-Client header"),
+        ("/users", {}, "users-fallback", 400, b"Unsupported role or missing X-Client header"),
     ],
     ids=["admin", "guest", "fallback-missing-header", "fallback-missing-query"],
 )
@@ -185,13 +186,20 @@ def test_users_match_readme_routes(
     readme_scenario_path: Path,
     target: str,
     headers: dict[str, str],
+    route_id: str,
     expected_status: int,
     expected_body: bytes,
 ) -> None:
     with _running_server(readme_scenario_path) as port:
-        status, response_headers, body = _request(port, "GET", target, headers=headers)
+        status, response_headers, body = _request(
+            port, "GET", target, headers={**headers, "X-Test-Case-ID": "matching"}
+        )
+        address = urlsplit(f"http://{HOST}:{port}")
+        for candidate in ("users-admin", "users-guest", "users-fallback"):
+            assert verify_count(address, candidate, int(candidate == route_id), "matching") == 0
 
     assert (status, body) == (expected_status, expected_body)
+
     if expected_status == 200:
         assert response_headers["Content-Type"] == "application/json"
 
@@ -295,13 +303,21 @@ def test_verbose_logs_query_and_masks_sensitive_headers(
     sensitive = ["aUtHoRiZaTiOn", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-API-Key"]
     headers = {name: "header-marker" for name in sensitive}
     headers["X-Client"] = "backend"
+    target = "/users?role=guest&role=%61dmin&blank="
+
+    with _running_server(readme_scenario_path) as port:
+        quiet_status, quiet_headers, quiet_body = _request(port, "GET", target, headers=headers)
+
+    assert all(not message.startswith("request verbose ") for message in caplog.messages)
+    caplog.clear()
 
     with _running_server(readme_scenario_path, verbose=True) as port:
-        status, _, body = _request(
-            port, "GET", "/users?role=guest&role=%61dmin&blank=", headers=headers
-        )
+        status, response_headers, body = _request(port, "GET", target, headers=headers)
 
     assert (status, body) == (200, b'{"role":"admin","permissions":["read","write"]}')
+    assert (status, response_headers["Content-Type"], body) == (
+        quiet_status, quiet_headers["Content-Type"], quiet_body
+    )
     details = [message for message in caplog.messages if message.startswith("request verbose ")]
     assert len(details) == 1
     assert "method=GET path='/users'" in details[0]
@@ -404,6 +420,56 @@ def test_other_requests_finish_while_first_step_is_delayed(
                 assert (response.status, response.read()) == (200, b"Delayed response")
 
     assert intervals == [2.0, 1.0]
+
+
+def test_filtered_reset_during_delayed_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    waiting = Event()
+    release = Event()
+    delayed_workers: list[Thread] = []
+
+    class ControlledWait(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            # Удерживаем только старый ответ, пока остальные запросы проходят.
+            if not waiting.is_set():
+                delayed_workers.append(current_thread())
+                waiting.set()
+                assert release.wait(timeout=5)
+
+            return False
+
+    monkeypatch.setattr(http_listener, "Event", ControlledWait)
+    group_a = {"X-Test-Case-ID": "a"}
+    group_b = {"X-Test-Case-ID": "b"}
+
+    with _running_server(DELAY_SCENARIO) as port:
+        address = urlsplit(f"http://{HOST}:{port}")
+        with closing(HTTPConnection(HOST, port, timeout=2)) as old_request:
+            old_request.request("GET", "/slow", headers=group_a)
+
+            try:
+                assert waiting.wait(timeout=2)
+                status, _, body = _request(port, "GET", "/slow", headers=group_b)
+                assert (status, body) == (200, b"Delayed response")
+                assert verify_count(address, "slow", 2, None) == 0
+
+                assert reset_state(address, "a") == 0
+                assert verify_count(address, "slow", 0, "a") == 0
+                assert verify_count(address, "slow", 1, "b") == 0
+
+                status, _, body = _request(port, "GET", "/slow", headers=group_a)
+                assert (status, body) == (200, b"Delayed response")
+            finally:
+                release.set()
+
+            with old_request.getresponse() as response:
+                assert (response.status, response.read()) == (200, b"Delayed response")
+
+        # Чтение ответа само по себе не означает, что поток уже завершился.
+        (old_worker,) = delayed_workers
+        old_worker.join(timeout=2)
+        assert not old_worker.is_alive()
+        assert verify_count(address, "slow", 1, "a") == 0
+        assert verify_count(address, "slow", 2, None) == 0
 
 
 def test_reset_preserves_in_flight_response_and_loaded_body(
