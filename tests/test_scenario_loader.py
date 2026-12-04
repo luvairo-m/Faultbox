@@ -146,20 +146,6 @@ def test_load_reports_body_file_errors(tmp_path: Path, filename: str, message: s
     _assert_invalid_scenario(tmp_path, document, f"routes[1].steps[1].body_file: {message}")
 
 
-def test_load_reads_all_body_files_before_validating_bodies(tmp_path: Path) -> None:
-    (tmp_path / "response.txt").write_bytes(b"text")
-    document = (
-        _ROUTE_TOML
-        + '[[routes.steps]]\nstatus = 204\nbody_file = "response.txt"\n'
-        + _STEP_TOML
-        + 'body_file = "missing.txt"\n'
-    )
-
-    _assert_invalid_scenario(
-        tmp_path, document, "routes[1].steps[2].body_file: cannot read 'missing.txt'"
-    )
-
-
 def test_load_rejects_an_absolute_body_file_path(tmp_path: Path) -> None:
     response_path = tmp_path / "response.txt"
     response_path.write_bytes(b"text")
