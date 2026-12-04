@@ -469,6 +469,17 @@ python -m venv .venv
 
 Для создания окружения нужен Python 3.11 или новее. Если `python` открывает Microsoft Store или не запускается, укажите полный путь к установленному интерпретатору в первых двух командах, например `& "C:\путь\к\python.exe" --version`.
 
+Шаблоны `faultbox init` доступны в установленном пакете. Готовые файлы из [`examples/`](examples/) берите из репозитория. Чтобы проверить пример из другого рабочего каталога, выполните этот блок PowerShell из корня репозитория после установки.
+
+```powershell
+$repo = (Get-Location).Path
+Push-Location ([System.IO.Path]::GetTempPath())
+& "$repo\.venv\Scripts\faultbox.exe" check "$repo\examples\body-file.toml"
+Pop-Location
+```
+
+`body_file` в этом примере читается относительно каталога сценария.
+
 Для работы над кодом установите пакет с набором `dev` вместо обычной установки.
 
 ```powershell
