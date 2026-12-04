@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from faultbox.server import DEFAULT_PORT
+from faultbox.server import DEFAULT_PORT, HOST
 
 
 def configure_run_parser(parser: argparse.ArgumentParser) -> None:
     """Добавить путь к сценарию и параметры запуска."""
     parser.add_argument("scenario", type=Path, help="Path to the TOML scenario.")
+    parser.add_argument(
+        "--host", type=_parse_host, default=HOST, help="IPv4 bind address (default: %(default)s)."
+    )
     parser.add_argument(
         "--port",
         type=_parse_port,
@@ -22,6 +25,15 @@ def configure_run_parser(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Log request headers, query parameters and body previews.",
     )
+
+
+def _parse_host(value: str) -> str:
+    host = value.strip()
+
+    if not host:
+        raise argparse.ArgumentTypeError("expected a non-empty address")
+
+    return host
 
 
 def _parse_port(value: str) -> int:

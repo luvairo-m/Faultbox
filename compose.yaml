@@ -1,0 +1,41 @@
+services:
+  faultbox:
+    build: .
+    image: faultbox:local
+    command: ["faultbox", "run", "/scenarios/${FAULTBOX_SCENARIO_FILE:-retry.toml}", "--host", "0.0.0.0"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - type: bind
+        source: ${FAULTBOX_SCENARIO_DIR:-./examples}
+        target: /scenarios
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |-
+          from http.client import HTTPConnection
+
+          connection = HTTPConnection('127.0.0.1', 8080, timeout=1)
+          connection.request('GET', '/__faultbox/health')
+          raise SystemExit(connection.getresponse().status != 200)
+      interval: 3s
+      timeout: 2s
+      retries: 5
+
+  demo:
+    image: faultbox:local
+    pull_policy: never
+    depends_on:
+      faultbox:
+        condition: service_healthy
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        python demo_client.py retry --host faultbox --test-case demo &&
+        exec faultbox verify --server http://faultbox:8080 --route payments --count 3 --test-case demo

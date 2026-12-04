@@ -49,7 +49,7 @@ def _run_faultbox(*arguments: str, cwd: Path | None = None) -> subprocess.Comple
 
 
 @contextmanager
-def _running_faultbox(directory: Path) -> Iterator[str]:
+def _running_faultbox(directory: Path, *arguments: str) -> Iterator[str]:
     # ОС назначает свободный порт при запуске, без окна между поиском порта и bind.
     entry_point = """\
 from faultbox.cli import main
@@ -62,7 +62,7 @@ raise SystemExit(main())
 
     with log_path.open("wb") as log:
         server = subprocess.Popen(
-            [sys.executable, "-c", entry_point, "run", "scenario.toml"],
+            [sys.executable, "-c", entry_point, "run", "scenario.toml", *arguments],
             cwd=directory,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -178,6 +178,20 @@ def test_cli_runs_and_resets_generated_retry_scenario(tmp_path: Path) -> None:
 
         after = _run_faultbox(*verify, "0", cwd=tmp_path)
         assert after.returncode == 0, after.stderr
+
+
+def test_run_listens_on_requested_host(tmp_path: Path) -> None:
+    (tmp_path / "scenario.toml").write_text(RUN_SCENARIO, encoding="utf-8")
+
+    with _running_faultbox(tmp_path, "--host", "0.0.0.0") as address:
+        assert address.startswith("http://0.0.0.0:")
+
+
+def test_run_rejects_empty_host() -> None:
+    result = _run_faultbox("run", "scenario.toml", "--host=")
+
+    assert result.returncode == 2
+    assert "argument --host: expected a non-empty address" in result.stderr
 
 
 @pytest.mark.parametrize(

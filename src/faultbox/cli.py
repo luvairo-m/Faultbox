@@ -25,7 +25,9 @@ def main() -> int:
 
     if arguments.command == "run":
         logging.basicConfig(level=logging.INFO, format="%(message)s")
-        return run_scenario(arguments.scenario, arguments.port, verbose=arguments.verbose)
+        return run_scenario(
+            arguments.scenario, arguments.port, host=arguments.host, verbose=arguments.verbose
+        )
 
     if arguments.command == "reset":
         return reset_state(arguments.server, arguments.test_case)

@@ -15,18 +15,19 @@ from faultbox.server.handler import _ScenarioHandler
 
 
 class _LocalHTTPServer(ThreadingHTTPServer):
+    server_address: tuple[str, int]
     allow_reuse_address = sys.platform != "win32"
     daemon_threads = False
     block_on_close = True
 
-    def __init__(self, port: int, engine: ScenarioEngine, *, verbose: bool) -> None:
+    def __init__(self, host: str, port: int, engine: ScenarioEngine, *, verbose: bool) -> None:
         self.engine = engine
         self.verbose = verbose
         self._stopping = Event()
         self._interrupt_requested = False
         self._connections: set[socket] = set()
         self._connections_lock = Lock()
-        super().__init__((HOST, port), _ScenarioHandler)
+        super().__init__((host, port), _ScenarioHandler)
 
     def get_request(self) -> tuple[socket, tuple[str, int]]:
         connection, address = super().get_request()
@@ -75,6 +76,8 @@ class _LocalHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def create_server(port: int, engine: ScenarioEngine, *, verbose: bool = False) -> _LocalHTTPServer:
-    """Открыть HTTP-сокет на 127.0.0.1. Его закрывает вызывающий код."""
-    return _LocalHTTPServer(port, engine, verbose=verbose)
+def create_server(
+    port: int, engine: ScenarioEngine, *, host: str = HOST, verbose: bool = False
+) -> _LocalHTTPServer:
+    """Открыть HTTP-сокет. Его закрывает вызывающий код."""
+    return _LocalHTTPServer(host, port, engine, verbose=verbose)

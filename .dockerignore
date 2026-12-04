@@ -1,0 +1,12 @@
+# В контекст сборки входят только файлы пакета и клиент.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+!src/**
+**/__pycache__/
+**/*.egg-info/
+!examples/
+examples/*
+!examples/demo_client.py
