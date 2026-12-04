@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
-from faultbox.constants import CONTROL_PREFIX, RESET_PATH, VERIFY_PATH
+from faultbox.constants import CONTROL_PREFIX, HEALTH_PATH, RESET_PATH, VERIFY_PATH
 from faultbox.engine import AssignedResponse, RequestContext
 from faultbox.server.control_routes import ControlOperation, ControlResponse, execute_control_route
 from faultbox.server.models import RequestBodyPreview
@@ -118,8 +118,18 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         return url.path or "/", url.query
 
     def _handle_control_request(self, path: str, query: str) -> RequestBodyPreview | None:
-        if path not in (RESET_PATH, VERIFY_PATH) or query:
+        if path not in (HEALTH_PATH, RESET_PATH, VERIFY_PATH) or query:
             self._send_control_error(HTTPStatus.NOT_FOUND, "Unknown control endpoint")
+            return None
+
+        if path == HEALTH_PATH:
+            if self.command != "GET":
+                self._send_control_error(
+                    HTTPStatus.METHOD_NOT_ALLOWED, "Use GET to check readiness", allow="GET"
+                )
+            else:
+                self._send_control_response(ControlResponse(HTTPStatus.OK, {"status": "ok"}))
+
             return None
 
         operation: ControlOperation
@@ -141,7 +151,9 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
     def _read_control_body(self, action: str) -> RequestBodyPreview | None:
         if self.command != "POST":
-            self._send_control_error(HTTPStatus.METHOD_NOT_ALLOWED, f"Use POST to {action}")
+            self._send_control_error(
+                HTTPStatus.METHOD_NOT_ALLOWED, f"Use POST to {action}", allow="POST"
+            )
             return None
 
         content_type = self.headers.get("Content-Type", "").partition(";")[0].strip().lower()
@@ -152,10 +164,12 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         return self._read_body(self._send_control_error, preview_bytes=MAX_REQUEST_BODY_BYTES)
 
-    def _send_control_error(self, status: HTTPStatus, message: str) -> None:
-        self._send_control_response(ControlResponse(status, {"error": message}))
+    def _send_control_error(
+        self, status: HTTPStatus, message: str, *, allow: str | None = None
+    ) -> None:
+        self._send_control_response(ControlResponse(status, {"error": message}), allow=allow)
 
-    def _send_control_response(self, response: ControlResponse) -> None:
+    def _send_control_response(self, response: ControlResponse, *, allow: str | None = None) -> None:
         body = None if response.payload is None else json.dumps(response.payload).encode("utf-8")
 
         with self._log_response_write(response.status):
@@ -167,8 +181,8 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
             self.send_header("Connection", "close")
 
-            if response.status == HTTPStatus.METHOD_NOT_ALLOWED:
-                self.send_header("Allow", "POST")
+            if allow is not None:
+                self.send_header("Allow", allow)
 
             self.end_headers()
 

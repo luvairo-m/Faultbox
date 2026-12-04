@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from http import HTTPStatus
 from logging import getLogger
 
-from faultbox.constants import CONTROL_PREFIX
+from faultbox.constants import CONTROL_PREFIX, HEALTH_PATH
 from faultbox.engine import AssignedResponse
 from faultbox.server.models import RequestBodyPreview
 from faultbox.server.request_body import BODY_PREVIEW_BYTES
@@ -23,6 +24,9 @@ def log_request_event(
     response: AssignedResponse | None = None,
 ) -> None:
     """Записать событие без query, тел и произвольных заголовков."""
+    if path == HEALTH_PATH and event == "written" and status == HTTPStatus.OK:
+        return
+
     if path is None:
         logger.info("http %s status=%s", event, status)
         return

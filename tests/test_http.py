@@ -106,8 +106,12 @@ def test_demo_client_retries_and_can_repeat_after_reset(
                 assert verify_count(address, "payments", 3, "retry-b") == 0
 
 
-@pytest.mark.parametrize(("status", "attempts"), [(500, 3), (400, 1)])
-def test_demo_client_stops_after_http_error(tmp_path: Path, status: int, attempts: int) -> None:
+@pytest.mark.parametrize(
+    ("status", "attempts"),
+    [(500, 3), (400, 1), (200, 1)],
+    ids=["retries-exhausted", "unexpected-error", "early-success"],
+)
+def test_demo_client_rejects_unexpected_status(tmp_path: Path, status: int, attempts: int) -> None:
     scenario = tmp_path / "scenario.toml"
     scenario.write_text(
         f"""\
@@ -128,6 +132,20 @@ status = {status}
 
         address = urlsplit(f"http://{HOST}:{port}")
         assert verify_count(address, "payments", attempts, "retry-error") == 0
+
+
+def test_health_stays_ready_after_scenario_error(readme_scenario_path: Path) -> None:
+    with _running_server(readme_scenario_path) as port:
+        address = urlsplit(f"http://{HOST}:{port}")
+        assert _request(port, "POST", "/payments")[0] == 500
+
+        status, _, body = _request(port, "GET", "/__faultbox/health")
+        assert (status, json.loads(body)) == (200, {"status": "ok"})
+
+        status, headers, _ = _request(port, "POST", "/__faultbox/health")
+        assert (status, headers["Allow"]) == (405, "GET")
+        assert verify_count(address, "payments", 1, None) == 0
+        assert _request(port, "POST", "/payments")[0] == 500
 
 
 def test_demo_client_times_out_after_one_request() -> None:
