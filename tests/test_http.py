@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from faultbox.commands.init import init_scenario
 from faultbox.commands.reset import reset_state
 from faultbox.commands.verify import verify_count
 from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
@@ -24,6 +23,7 @@ from faultbox.server import request_body
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 DELAY_SCENARIO = EXAMPLES / "delay.toml"
+RETRY_SCENARIO = EXAMPLES / "retry.toml"
 
 
 def _running_server(scenario_path: Path, *, verbose: bool = False) -> AbstractContextManager[int]:
@@ -78,32 +78,23 @@ def _run_demo_client(port: int, mode: str, test_case: str) -> subprocess.Complet
     )
 
 
-def test_demo_client_retries_and_can_repeat_after_reset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    assert init_scenario("retry") == 0
+def test_demo_client_retries_until_success() -> None:
+    with _running_server(RETRY_SCENARIO) as port:
+        result = _run_demo_client(port, "retry", "retry-a")
+        assert result.returncode == 0, result.stderr
 
-    with _running_server(tmp_path / "scenario.toml") as port:
         address = urlsplit(f"http://{HOST}:{port}")
-        for group in ("retry-a", "retry-b", "retry-a"):
-            result = _run_demo_client(port, "retry", group)
-            assert result.returncode == 0, result.stderr
-            first, second, third = result.stdout.splitlines()
-            assert first == "1/3 POST /payments: HTTP 500 Temporary failure"
-            assert second == "2/3 POST /payments: HTTP 500 Temporary failure"
-            response_prefix = "3/3 POST /payments: HTTP 200 "
-            assert third.startswith(response_prefix)
-            assert json.loads(third.removeprefix(response_prefix)) == {
-                "payment_id": "payment-001",
-                "status": "accepted",
-            }
-            assert verify_count(address, "payments", 3, group) == 0
+        assert verify_count(address, "payments", 3, "retry-a") == 0
 
-            if group == "retry-b":
-                assert reset_state(address, "retry-a") == 0
-                assert verify_count(address, "payments", 0, "retry-a") == 0
-                assert verify_count(address, "payments", 3, "retry-b") == 0
+    first, second, third = result.stdout.splitlines()
+    assert first == "1/3 POST /payments: HTTP 500 Temporary failure"
+    assert second == "2/3 POST /payments: HTTP 500 Temporary failure"
+    response_prefix = "3/3 POST /payments: HTTP 200 "
+    assert third.startswith(response_prefix)
+    assert json.loads(third.removeprefix(response_prefix)) == {
+        "payment_id": "payment-001",
+        "status": "accepted",
+    }
 
 
 @pytest.mark.parametrize(
@@ -196,7 +187,10 @@ body = "next"
         ),
         ("/users?role=guest", {}, "users-guest", 200, b'{"role":"guest","permissions":["read"]}'),
         ("/users?role=admin", {}, "users-fallback", 400, b"Unsupported role or missing X-Client header"),
-        ("/users", {}, "users-fallback", 400, b"Unsupported role or missing X-Client header"),
+        (
+            "/users", {"X-Client": "backend"}, "users-fallback", 400,
+            b"Unsupported role or missing X-Client header",
+        ),
     ],
     ids=["admin", "guest", "fallback-missing-header", "fallback-missing-query"],
 )

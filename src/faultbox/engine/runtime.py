@@ -16,6 +16,11 @@ from faultbox.scenario.models import ResponseStep, Route, Scenario
 logger = getLogger(__name__)
 
 
+def _normalize_test_case_id(test_case_id: str) -> str | None:
+    """Получить ключ группы. Пустое значение обозначает общую группу."""
+    return test_case_id.strip(" \t") or None
+
+
 @dataclass
 class _RouteState:
     responses: Iterator[tuple[int, ResponseStep]]
@@ -46,7 +51,7 @@ class ScenarioEngine:
         if route is None:
             return None
 
-        test_case_id = headers.get(TEST_CASE_HEADER, "").strip(" \t") or None
+        test_case_id = _normalize_test_case_id(headers.get(TEST_CASE_HEADER, ""))
 
         with self._state_lock:
             route_states = self._states_by_test_case.setdefault(test_case_id, {})
@@ -88,7 +93,7 @@ class ScenarioEngine:
                     if route_id in route_states
                 )
 
-            group = test_case_id.strip(" \t") or None
+            group = _normalize_test_case_id(test_case_id)
             state = self._states_by_test_case.get(group, {}).get(route_id)
             return 0 if state is None else state.assignment_count
 
@@ -100,7 +105,7 @@ class ScenarioEngine:
                 self._states_by_test_case.clear()
             else:
                 scope = "test_case"
-                test_case_id = test_case_id.strip(" \t") or None
+                test_case_id = _normalize_test_case_id(test_case_id)
                 self._states_by_test_case.pop(test_case_id, None)
 
         logger.info("reset scope=%s test_case_id=%r", scope, test_case_id)
