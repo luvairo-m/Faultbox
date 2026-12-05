@@ -233,6 +233,12 @@ def test_load_rejects_invalid_structure(tmp_path: Path, document: str, message: 
         ("path", '"/payments today"', "path: cannot contain spaces or control characters"),
         ("path", r'"/payments\ttoday"', "path: cannot contain spaces or control characters"),
         ("path", r'"/payments\u0000"', "path: cannot contain spaces or control characters"),
+        pytest.param(
+            "path",
+            '"/тест"',
+            "path: percent-encode non-ASCII characters using UTF-8",
+            id="non-ascii-path",
+        ),
         ("path", '"/__faultbox/reset"', "path: prefix /__faultbox/ is reserved"),
         ("extra", "true", "extra: unknown field"),
         ("match", "[]", "match: expected a table"),
@@ -378,6 +384,17 @@ def test_load_rejects_invalid_match_header_name(tmp_path: Path) -> None:
 
     _assert_invalid_scenario(
         tmp_path, document, "routes[1].match.headers['X-Client:']: invalid HTTP header name"
+    )
+
+
+@pytest.mark.parametrize("value_toml", ['" backend"', r'"\tbackend"'], ids=["space", "tab"])
+def test_load_rejects_leading_whitespace_in_match_header(tmp_path: Path, value_toml: str) -> None:
+    document = _ROUTE_TOML + f'match.headers = {{ "X-Client" = {value_toml} }}\n' + _STEP_TOML
+
+    _assert_invalid_scenario(
+        tmp_path,
+        document,
+        "routes[1].match.headers['X-Client']: header value cannot start with a space or tab",
     )
 
 

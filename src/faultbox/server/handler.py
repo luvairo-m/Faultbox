@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
@@ -18,6 +18,7 @@ from faultbox.server.request_body import (
     BODY_PREVIEW_BYTES,
     MAX_REQUEST_BODY_BYTES,
     RequestBodyError,
+    get_request_body_length,
     read_request_body,
 )
 from faultbox.server.request_log import log_request_details, log_request_event
@@ -56,12 +57,23 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             return
 
         self._request_path = path
+        is_control = path.startswith(CONTROL_PREFIX)
         query = parse_qs(query_string, keep_blank_values=True)
 
-        if path.startswith(CONTROL_PREFIX):
-            body = self._handle_control_request(path, query_string)
-        else:
-            body = self._handle_scenario_request(path, query)
+        try:
+            body_length = get_request_body_length(self.headers)
+
+            if is_control:
+                body = self._handle_control_request(path, query_string, body_length)
+            else:
+                body = self._handle_scenario_request(path, query, body_length)
+        except RequestBodyError as error:
+            if is_control:
+                self._send_control_error(error.status, str(error))
+            else:
+                self.send_error(error.status, str(error))
+
+            body = None
 
         if self.server.verbose:
             headers = [
@@ -117,7 +129,9 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         return url.path or "/", url.query
 
-    def _handle_control_request(self, path: str, query: str) -> RequestBodyPreview | None:
+    def _handle_control_request(
+        self, path: str, query: str, body_length: int
+    ) -> RequestBodyPreview | None:
         if path not in (HEALTH_PATH, RESET_PATH, VERIFY_PATH) or query:
             self._send_control_error(HTTPStatus.NOT_FOUND, "Unknown control endpoint")
             return None
@@ -139,7 +153,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         else:
             operation, action = "verify", "verify counts"
 
-        body = self._read_control_body(action)
+        body = self._read_control_body(action, body_length)
 
         if body is None:
             return None
@@ -149,7 +163,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
         return body
 
-    def _read_control_body(self, action: str) -> RequestBodyPreview | None:
+    def _read_control_body(self, action: str, body_length: int) -> RequestBodyPreview | None:
         if self.command != "POST":
             self._send_control_error(
                 HTTPStatus.METHOD_NOT_ALLOWED, f"Use POST to {action}", allow="POST"
@@ -162,7 +176,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             self._send_control_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Expected application/json")
             return None
 
-        return self._read_body(self._send_control_error, preview_bytes=MAX_REQUEST_BODY_BYTES)
+        return self._read_body(body_length, preview_bytes=MAX_REQUEST_BODY_BYTES)
 
     def _send_control_error(
         self, status: HTTPStatus, message: str, *, allow: str | None = None
@@ -190,13 +204,10 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
 
     def _handle_scenario_request(
-        self, path: str, query: dict[str, list[str]]
-    ) -> RequestBodyPreview | None:
+        self, path: str, query: dict[str, list[str]], body_length: int
+    ) -> RequestBodyPreview:
         preview_bytes = BODY_PREVIEW_BYTES if self.server.verbose else 0
-        preview = self._read_body(self.send_error, preview_bytes=preview_bytes)
-
-        if preview is None:
-            return None
+        preview = self._read_body(body_length, preview_bytes=preview_bytes)
 
         request = RequestContext(
             method=self.command,
@@ -253,21 +264,11 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
-    def _read_body(
-        self,
-        send_error: Callable[[HTTPStatus, str], None],
-        *,
-        preview_bytes: int,
-    ) -> RequestBodyPreview | None:
-        try:
-            return read_request_body(
-                self.headers,
-                self.rfile,
-                self.connection,
-                timeout=self.timeout,
-                preview_bytes=preview_bytes,
-            )
-        except RequestBodyError as error:
-            send_error(error.status, str(error))
-
-        return None
+    def _read_body(self, body_length: int, *, preview_bytes: int) -> RequestBodyPreview:
+        return read_request_body(
+            self.rfile,
+            self.connection,
+            length=body_length,
+            timeout=self.timeout,
+            preview_bytes=preview_bytes,
+        )

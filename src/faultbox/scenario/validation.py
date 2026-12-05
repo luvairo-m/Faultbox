@@ -68,6 +68,9 @@ def _validate_path(path: str, field: str) -> None:
     if any(ord(char) <= 32 or char == "\x7f" for char in path):
         raise ValueError(f"{field}: cannot contain spaces or control characters")
 
+    if not path.isascii():
+        raise ValueError(f"{field}: percent-encode non-ASCII characters using UTF-8")
+
     if path.startswith(CONTROL_PREFIX):
         raise ValueError(f"{field}: prefix {CONTROL_PREFIX} is reserved")
 
@@ -78,6 +81,10 @@ def _validate_match_headers(headers: dict[str, str], field: str) -> None:
     for name, value in headers.items():
         header_field = f"{field}[{name!r}]"
         _validate_header(name, value, header_field)
+
+        # HTTP-парсер удаляет пробелы и табуляции в начале значения.
+        if value.startswith((" ", "\t")):
+            raise ValueError(f"{header_field}: header value cannot start with a space or tab")
 
         normalized_name = name.lower()
 

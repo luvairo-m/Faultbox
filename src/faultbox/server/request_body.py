@@ -25,16 +25,14 @@ class RequestBodyError(Exception):
 
 
 def read_request_body(
-    headers: Message | Mapping[str, str],
     stream: BufferedIOBase,
     connection: socket,
     *,
+    length: int,
     timeout: float,
     preview_bytes: int,
 ) -> RequestBodyPreview:
     """Прочитать тело до дедлайна и сохранить его начало."""
-    length = _request_body_length(headers)
-
     try:
         return _read_preview(stream, connection, length, preview_bytes, timeout)
     except EOFError as error:
@@ -43,7 +41,8 @@ def read_request_body(
         raise RequestBodyError(HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body") from error
 
 
-def _request_body_length(headers: Message | Mapping[str, str]) -> int:
+def get_request_body_length(headers: Message | Mapping[str, str]) -> int:
+    """Проверить заголовки тела и вернуть его длину в байтах."""
     # У запроса без версии HTTP заголовки могут быть обычным словарём.
     lengths = [value for name, value in headers.items() if name.lower() == "content-length"]
 

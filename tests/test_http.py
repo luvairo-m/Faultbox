@@ -139,6 +139,27 @@ def test_health_stays_ready_after_scenario_error(readme_scenario_path: Path) -> 
         assert _request(port, "POST", "/payments")[0] == 500
 
 
+@pytest.mark.parametrize(
+    ("request_headers", "expected_status", "message"),
+    [
+        ({"Expect": "100-continue", "Content-Length": "1"}, 417, "Expect is not supported"),
+        ({"Content-Length": "invalid"}, 400, "Invalid Content-Length"),
+        ({"Content-Length": "1048577"}, 413, "Request body exceeds 1048576 bytes"),
+        ({"Transfer-Encoding": "chunked"}, 501, "Transfer-Encoding is not supported"),
+    ],
+    ids=["expect", "invalid-length", "oversized-body", "transfer-encoding"],
+)
+def test_health_rejects_invalid_body_headers(
+    readme_scenario_path: Path, request_headers: dict[str, str], expected_status: int, message: str
+) -> None:
+    with _running_server(readme_scenario_path) as port:
+        status, headers, body = _request(port, "GET", "/__faultbox/health", headers=request_headers)
+
+    assert status == expected_status
+    assert headers["Content-Type"] == "application/json"
+    assert json.loads(body) == {"error": message}
+
+
 def test_demo_client_times_out_after_one_request() -> None:
     with _running_server(DELAY_SCENARIO) as port:
         result = _run_demo_client(port, "timeout", "timeout-a")
