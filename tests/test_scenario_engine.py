@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 
@@ -154,6 +155,62 @@ def test_reset_restarts_selected_groups_for_every_route(
         assert response is not None
         expected = (1, 1, 503) if group in reset_groups else (2, 2, 200)
         assert (response.step_number, response.assignment_number, response.status) == expected
+
+
+def test_reset_waits_for_assignment_and_restarts_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+    steps = [ResponseStep(503), ResponseStep(200)]
+    engine = ScenarioEngine(Scenario(routes=[Route("items", "GET", "/items", steps)]))
+    request = RequestContext("GET", "/items", {"X-Test-Case-ID": "case-a"})
+    step_selected = Event()
+    finish_assignment = Event()
+    reset_waiting = Event()
+    state_lock = engine._state_lock
+    generate_responses = engine._generate_numbered_responses
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            if state_lock.acquire(blocking=False):
+                return
+
+            # Сброс дошёл до блокировки, которую ещё удерживает поток назначения.
+            reset_waiting.set()
+            assert state_lock.acquire(timeout=5), "reset could not acquire the state lock"
+
+        def __exit__(self, *exc_info: object) -> None:
+            state_lock.release()
+
+    def pause_second_step(steps: list[ResponseStep]) -> Iterator[tuple[int, ResponseStep]]:
+        for step_number, step in generate_responses(steps):
+            if step_number == 2:
+                step_selected.set()
+                assert finish_assignment.wait(timeout=5), "test did not release assignment"
+
+            yield step_number, step
+
+    monkeypatch.setattr(engine, "_state_lock", ObservedLock())
+    monkeypatch.setattr(engine, "_generate_numbered_responses", pause_second_step)
+    engine.next_response(request)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assignment = workers.submit(engine.next_response, request)
+        try:
+            assert step_selected.wait(timeout=5), "second step was not selected"
+            reset = workers.submit(engine.reset, "case-a")
+            assert reset_waiting.wait(timeout=5), "reset did not wait for the assignment"
+        finally:
+            finish_assignment.set()
+
+        response = assignment.result(timeout=5)
+        reset.result(timeout=5)
+
+    assert response is not None
+    assert (response.step_number, response.assignment_number, response.status) == (2, 2, 200)
+    assert engine.count_assignments("items", "case-a") == 0
+
+    restarted = engine.next_response(request)
+
+    assert restarted is not None
+    assert (restarted.step_number, restarted.assignment_number, restarted.status) == (1, 1, 503)
 
 
 def test_reset_logs_each_operation(caplog: pytest.LogCaptureFixture) -> None:

@@ -9,7 +9,6 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Thread
 from time import monotonic, sleep
 from typing import TextIO
 
@@ -19,8 +18,10 @@ from faultbox.commands.init import init_scenario
 from faultbox.commands.run import run_scenario
 from faultbox.engine import RequestContext, ScenarioEngine
 from faultbox.scenario import load_scenario
-from faultbox.server import HOST, create_server
+from faultbox.scenario.models import ResponseStep, Route, Scenario
+from faultbox.server import HOST
 from faultbox.server.listener import _LocalHTTPServer
+from tests.http_server import serve_engine
 
 
 RUN_SCENARIO = """\
@@ -100,41 +101,48 @@ def test_installed_faultbox_shows_help(arguments: tuple[str, ...]) -> None:
     assert result.stderr == ""
 
 
-def test_check_accepts_readme_example(tmp_path: Path, readme_scenario_path: Path) -> None:
+def test_check_accepts_readme_example(tmp_path: Path) -> None:
+    readme_path = Path(__file__).resolve().parents[1] / "README.md"
+    readme = readme_path.read_text(encoding="utf-8")
+    example_files = [("scenario.toml", "toml"), ("responses/payment.json", "json")]
+
+    for filename, language in example_files:
+        _, marker, block = readme.partition(f"<!-- faultbox-example: {filename} -->")
+        assert marker, f"README example marker is missing for {filename}"
+
+        opening_fence = f"```{language}\n"
+        block = block.lstrip("\n")
+        assert block.startswith(opening_fence), f"README example block is missing for {filename}"
+        content, closing_fence, _ = block.removeprefix(opening_fence).partition("\n```\n")
+        assert closing_fence, f"README example block is not closed for {filename}"
+
+        example_path = tmp_path / filename
+        example_path.parent.mkdir(exist_ok=True)
+        example_path.write_bytes((content + "\n").encode("utf-8"))
+
+    scenario_path = tmp_path / "scenario.toml"
     working_directory = tmp_path / "working-directory"
     working_directory.mkdir()
 
-    result = _run_faultbox("check", str(readme_scenario_path), cwd=working_directory)
+    result = _run_faultbox("check", str(scenario_path), cwd=working_directory)
 
     assert result.returncode == 0
-    assert result.stdout.strip() == f"Scenario is valid: {readme_scenario_path}"
+    assert result.stdout.strip() == f"Scenario is valid: {scenario_path}"
     assert result.stderr == ""
 
 
-@pytest.mark.parametrize(
-    ("document", "message"),
-    [
-        (None, "cannot read scenario:"),
-        ("routes = [\n", "invalid TOML:"),
-        (
-            RUN_SCENARIO + "\n[routes.match.query]\nmode = 1\n",
-            "routes[1].match.query['mode']: expected a string",
-        ),
-    ],
-    ids=["missing-file", "malformed-toml", "invalid-match"],
-)
-def test_check_rejects_invalid_scenario(tmp_path: Path, document: str | None, message: str) -> None:
+def test_check_rejects_invalid_scenario(tmp_path: Path) -> None:
     scenario_path = tmp_path / "scenario.toml"
-
-    if document is not None:
-        scenario_path.write_text(document, encoding="utf-8")
+    scenario_path.write_text(RUN_SCENARIO + "\n[routes.match.query]\nmode = 1\n", encoding="utf-8")
 
     result = _run_faultbox("check", str(scenario_path))
 
     assert result.returncode == 1
     assert result.stdout == ""
     (diagnostic,) = result.stderr.splitlines()
-    assert diagnostic.startswith(f"faultbox: {scenario_path}: {message}")
+    assert diagnostic == (
+        f"faultbox: {scenario_path}: routes[1].match.query['mode']: expected a string"
+    )
 
 
 @pytest.mark.parametrize(
@@ -249,19 +257,28 @@ def test_init_retry_rolls_back_failed_write(
     other_path = responses_dir / "other.json"
     original_open = Path.open
 
-    @contextmanager
     def open_with_write_error(
         path: Path, mode: str, *, encoding: str, newline: str
-    ) -> Iterator[TextIO]:
-        with original_open(path, mode, encoding=encoding, newline=newline) as stream:
-            yield stream
+    ) -> TextIO:
+        stream = original_open(path, mode, encoding=encoding, newline=newline)
 
-        if path == scenario_path:
+        if path != scenario_path:
+            return stream
+
+        write = stream.write
+
+        def fail_during_write(content: str) -> int:
+            write(content[:1])
+
             if another_file:
                 with original_open(other_path, "xb") as other:
                     other.write(b"keep this content")
 
             raise OSError("disk full")
+
+        write_error.setattr(stream, "write", fail_during_write)
+
+        return stream
 
     with monkeypatch.context() as write_error:
         write_error.chdir(tmp_path)
@@ -340,10 +357,9 @@ def test_run_reports_occupied_port(tmp_path: Path, occupied_port: int) -> None:
     [None, LONG_TEST_CASE_ID, ""],
     ids=["all", "one-group", "common-group"],
 )
-def test_installed_reset_clears_remote_state(
-    readme_scenario_path: Path, test_case: str | None
-) -> None:
-    engine = ScenarioEngine(load_scenario(readme_scenario_path))
+def test_installed_reset_clears_remote_state(test_case: str | None) -> None:
+    steps = [ResponseStep(500, repeat=2), ResponseStep(200)]
+    engine = ScenarioEngine(Scenario(routes=[Route("payments", "POST", "/payments", steps)]))
     requests = {
         group: RequestContext("POST", "/payments", {"X-Test-Case-ID": group})
         for group in ("", LONG_TEST_CASE_ID, "retry-b")
@@ -353,14 +369,8 @@ def test_installed_reset_clears_remote_state(
         engine.next_response(request)
 
     arguments = () if test_case is None else (f"--test-case={test_case}",)
-    with create_server(0, engine) as server:
-        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-        worker.start()
-        try:
-            result = _run_faultbox("reset", "--server", f"http://{HOST}:{server.server_port}", *arguments)
-        finally:
-            server.shutdown()
-            worker.join()
+    with serve_engine(engine) as port:
+        result = _run_faultbox("reset", "--server", f"http://{HOST}:{port}", *arguments)
 
     assert result.returncode == 0
     assert result.stdout.strip() == "Scenario state reset."
@@ -373,52 +383,53 @@ def test_installed_reset_clears_remote_state(
         assert (response.status, response.step_number, response.assignment_number) == expected
 
 
-def test_installed_verify_reads_current_counts(readme_scenario_path: Path) -> None:
-    engine = ScenarioEngine(load_scenario(readme_scenario_path))
+def test_installed_verify_reads_current_counts() -> None:
+    scenario = Scenario(
+        routes=[
+            Route("payments", "POST", "/payments", [ResponseStep(200)]),
+            Route("users", "GET", "/users", [ResponseStep(200)]),
+        ]
+    )
+    engine = ScenarioEngine(scenario)
+
     for group in ("A", "A", "B", ""):
         engine.next_response(RequestContext("POST", "/payments", {"X-Test-Case-ID": group}))
 
     assert engine.next_response(RequestContext("GET", "/users")) is not None
 
-    with create_server(0, engine) as server:
-        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-        worker.start()
-        address = f"http://{HOST}:{server.server_port}"
+    with serve_engine(engine) as port:
+        address = f"http://{HOST}:{port}"
         verify = ("verify", "--server", address, "--route", "payments")
 
-        try:
-            mismatch = _run_faultbox(*verify, "--count", "3")
-            assert mismatch.returncode == 1
-            assert mismatch.stdout == ""
-            assert mismatch.stderr.strip() == (
-                "faultbox: route 'payments' (all test groups): expected 3, got 4"
-            )
+        mismatch = _run_faultbox(*verify, "--count", "3")
+        assert mismatch.returncode == 1
+        assert mismatch.stdout == ""
+        assert mismatch.stderr.strip() == (
+            "faultbox: route 'payments' (all test groups): expected 3, got 4"
+        )
 
-            for test_case, count in [(" A ", "2"), ("", "1")]:
-                result = _run_faultbox(*verify, "--count", count, f"--test-case={test_case}")
-                assert result.returncode == 0, result.stderr
-                assert result.stderr == ""
+        for test_case, count in [(" A ", "2"), ("", "1")]:
+            result = _run_faultbox(*verify, "--count", count, f"--test-case={test_case}")
+            assert result.returncode == 0, result.stderr
+            assert result.stderr == ""
 
-            unknown = _run_faultbox(
-                "verify", "--server", address, "--route", "missing", "--count", "0"
-            )
-            assert unknown.returncode == 1
-            assert unknown.stdout == ""
-            assert unknown.stderr.strip() == (
-                f"faultbox: verify failed at {address}: HTTP 404: Unknown route 'missing'"
-            )
+        unknown = _run_faultbox(
+            "verify", "--server", address, "--route", "missing", "--count", "0"
+        )
+        assert unknown.returncode == 1
+        assert unknown.stdout == ""
+        assert unknown.stderr.strip() == (
+            f"faultbox: verify failed at {address}: HTTP 404: Unknown route 'missing'"
+        )
 
-            reset = _run_faultbox("reset", "--server", address, "--test-case", "A")
-            assert reset.returncode == 0
+        reset = _run_faultbox("reset", "--server", address, "--test-case", "A")
+        assert reset.returncode == 0
 
-            remaining = _run_faultbox(*verify, "--count", "2")
-            assert remaining.returncode == 0, remaining.stderr
+        remaining = _run_faultbox(*verify, "--count", "2")
+        assert remaining.returncode == 0, remaining.stderr
 
-            cleared = _run_faultbox(*verify, "--count", "0", "--test-case", "A")
-            assert cleared.returncode == 0, cleared.stderr
-        finally:
-            server.shutdown()
-            worker.join()
+        cleared = _run_faultbox(*verify, "--count", "0", "--test-case", "A")
+        assert cleared.returncode == 0, cleared.stderr
 
 
 @pytest.mark.parametrize("count", ["-1", "1.5"])

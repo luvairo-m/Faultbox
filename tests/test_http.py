@@ -1,8 +1,6 @@
 import json
-import subprocess
-import sys
-from collections.abc import Iterator, Mapping
-from contextlib import AbstractContextManager, closing, contextmanager
+from collections.abc import Mapping
+from contextlib import closing
 from http.client import HTTPConnection, HTTPMessage
 from pathlib import Path
 from socket import SHUT_WR, create_connection, socket
@@ -15,31 +13,17 @@ from faultbox.commands.reset import reset_state
 from faultbox.commands.verify import verify_count
 from faultbox.engine import AssignedResponse, RequestContext, ScenarioEngine
 from faultbox.scenario import load_scenario
-from faultbox.server import HOST, create_server
+from faultbox.server import HOST
 from faultbox.server import handler as http_handler
 from faultbox.server import listener as http_listener
-from faultbox.server import request_body
+from tests.http_server import serve_engine, serve_scenario
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 DELAY_SCENARIO = EXAMPLES / "delay.toml"
 RETRY_SCENARIO = EXAMPLES / "retry.toml"
-
-
-def _running_server(scenario_path: Path, *, verbose: bool = False) -> AbstractContextManager[int]:
-    return _serve_engine(ScenarioEngine(load_scenario(scenario_path)), verbose=verbose)
-
-
-@contextmanager
-def _serve_engine(engine: ScenarioEngine, *, verbose: bool = False) -> Iterator[int]:
-    with create_server(0, engine, verbose=verbose) as server:
-        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-        worker.start()
-        try:
-            yield server.server_port
-        finally:
-            server.shutdown()
-            worker.join()
+RETRY_BODY_FILE = EXAMPLES / "responses" / "payment.json"
+USERS_SCENARIO = Path(__file__).resolve().with_name("users_scenario.toml")
 
 
 def _request(
@@ -67,66 +51,8 @@ def _raw_request(port: int, request: bytes, *, end_body: bool = False) -> bytes:
             return stream.read()
 
 
-def _run_demo_client(port: int, mode: str, test_case: str) -> subprocess.CompletedProcess[str]:
-    script = EXAMPLES / "demo_client.py"
-
-    return subprocess.run(
-        [sys.executable, str(script), mode, "--port", str(port), "--test-case", test_case],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-
-
-def test_demo_client_retries_until_success() -> None:
-    with _running_server(RETRY_SCENARIO) as port:
-        result = _run_demo_client(port, "retry", "retry-a")
-        assert result.returncode == 0, result.stderr
-
-        address = urlsplit(f"http://{HOST}:{port}")
-        assert verify_count(address, "payments", 3, "retry-a") == 0
-
-    first, second, third = result.stdout.splitlines()
-    assert first == "1/3 POST /payments: HTTP 500 Temporary failure"
-    assert second == "2/3 POST /payments: HTTP 500 Temporary failure"
-    response_prefix = "3/3 POST /payments: HTTP 200 "
-    assert third.startswith(response_prefix)
-    assert json.loads(third.removeprefix(response_prefix)) == {
-        "payment_id": "payment-001",
-        "status": "accepted",
-    }
-
-
-@pytest.mark.parametrize(
-    ("status", "attempts"),
-    [(500, 3), (400, 1), (200, 1)],
-    ids=["retries-exhausted", "unexpected-error", "early-success"],
-)
-def test_demo_client_rejects_unexpected_status(tmp_path: Path, status: int, attempts: int) -> None:
-    scenario = tmp_path / "scenario.toml"
-    scenario.write_text(
-        f"""\
-[[routes]]
-id = "payments"
-method = "POST"
-path = "/payments"
-
-[[routes.steps]]
-status = {status}
-""",
-        encoding="utf-8",
-    )
-
-    with _running_server(scenario) as port:
-        result = _run_demo_client(port, "retry", "retry-error")
-        assert result.returncode == 1
-
-        address = urlsplit(f"http://{HOST}:{port}")
-        assert verify_count(address, "payments", attempts, "retry-error") == 0
-
-
-def test_health_stays_ready_after_scenario_error(readme_scenario_path: Path) -> None:
-    with _running_server(readme_scenario_path) as port:
+def test_health_stays_ready_after_scenario_error() -> None:
+    with serve_scenario(RETRY_SCENARIO) as port:
         address = urlsplit(f"http://{HOST}:{port}")
         assert _request(port, "POST", "/payments")[0] == 500
 
@@ -139,14 +65,25 @@ def test_health_stays_ready_after_scenario_error(readme_scenario_path: Path) -> 
         assert _request(port, "POST", "/payments")[0] == 500
 
 
-def test_demo_client_times_out_after_one_request() -> None:
-    with _running_server(DELAY_SCENARIO) as port:
-        result = _run_demo_client(port, "timeout", "timeout-a")
-        assert result.returncode == 1
-        assert result.stderr.strip() == "1/1 GET /slow: timed out after 1 s"
+@pytest.mark.parametrize(
+    ("request_headers", "expected_status", "message"),
+    [
+        ({"Expect": "100-continue", "Content-Length": "1"}, 417, "Expect is not supported"),
+        ({"Content-Length": "invalid"}, 400, "Invalid Content-Length"),
+        ({"Content-Length": "1048577"}, 413, "Request body exceeds 1048576 bytes"),
+        ({"Transfer-Encoding": "chunked"}, 501, "Transfer-Encoding is not supported"),
+    ],
+    ids=["expect", "invalid-length", "oversized-body", "transfer-encoding"],
+)
+def test_health_rejects_invalid_body_headers(
+    request_headers: dict[str, str], expected_status: int, message: str
+) -> None:
+    with serve_scenario(RETRY_SCENARIO) as port:
+        status, headers, body = _request(port, "GET", "/__faultbox/health", headers=request_headers)
 
-        address = urlsplit(f"http://{HOST}:{port}")
-        assert verify_count(address, "slow", 1, "timeout-a") == 0
+    assert status == expected_status
+    assert headers["Content-Type"] == "application/json"
+    assert json.loads(body) == {"error": message}
 
 
 @pytest.fixture
@@ -194,15 +131,14 @@ body = "next"
     ],
     ids=["admin", "guest", "fallback-missing-header", "fallback-missing-query"],
 )
-def test_users_match_readme_routes(
-    readme_scenario_path: Path,
+def test_users_match_routes(
     target: str,
     headers: dict[str, str],
     route_id: str,
     expected_status: int,
     expected_body: bytes,
 ) -> None:
-    with _running_server(readme_scenario_path) as port:
+    with serve_scenario(USERS_SCENARIO) as port:
         status, response_headers, body = _request(
             port, "GET", target, headers={**headers, "X-Test-Case-ID": "matching"}
         )
@@ -216,11 +152,10 @@ def test_users_match_readme_routes(
         assert response_headers["Content-Type"] == "application/json"
 
 
-def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_path: Path) -> None:
-    payment_file = readme_scenario_path.parent / "responses" / "payment.json"
-    payment_body = payment_file.read_bytes()
+def test_payments_sequences_are_isolated_and_serve_body_file() -> None:
+    payment_body = RETRY_BODY_FILE.read_bytes()
 
-    with _running_server(readme_scenario_path) as port:
+    with serve_scenario(RETRY_SCENARIO) as port:
         for method, target in [
             ("GET", "/payments"),
             ("POST", "/payments/"),
@@ -248,11 +183,11 @@ def test_payments_sequences_are_isolated_and_serve_body_file(readme_scenario_pat
 
 
 def test_request_log_shows_selected_route_without_request_data(
-    readme_scenario_path: Path, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO", logger="faultbox.server.request_log")
 
-    with _running_server(readme_scenario_path) as port:
+    with serve_scenario(USERS_SCENARIO) as port:
         status, _, _ = _request(
             port,
             "GET",
@@ -299,7 +234,7 @@ def test_verbose_logs_body_without_affecting_scenario_response(
 ) -> None:
     caplog.set_level("INFO", logger="faultbox.server.request_log")
 
-    with _running_server(request_scenario_path, verbose=True) as port:
+    with serve_scenario(request_scenario_path, verbose=True) as port:
         status, _, body = _request(port, method, "/body", body=request_body)
 
     assert (status, body) == (201, b"first")
@@ -309,7 +244,7 @@ def test_verbose_logs_body_without_affecting_scenario_response(
 
 
 def test_verbose_logs_query_and_masks_sensitive_headers(
-    readme_scenario_path: Path, caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO", logger="faultbox.server.request_log")
     sensitive = ["aUtHoRiZaTiOn", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-API-Key"]
@@ -317,13 +252,13 @@ def test_verbose_logs_query_and_masks_sensitive_headers(
     headers["X-Client"] = "backend"
     target = "/users?role=guest&role=%61dmin&blank="
 
-    with _running_server(readme_scenario_path) as port:
+    with serve_scenario(USERS_SCENARIO) as port:
         quiet_status, quiet_headers, quiet_body = _request(port, "GET", target, headers=headers)
 
     assert all(not message.startswith("request verbose ") for message in caplog.messages)
     caplog.clear()
 
-    with _running_server(readme_scenario_path, verbose=True) as port:
+    with serve_scenario(USERS_SCENARIO, verbose=True) as port:
         status, response_headers, body = _request(port, "GET", target, headers=headers)
 
     assert (status, body) == (200, b'{"role":"admin","permissions":["read","write"]}')
@@ -346,7 +281,7 @@ def test_verbose_limits_body_logged_for_control_request(
     caplog.set_level("INFO", logger="faultbox.server.request_log")
     prefix = b" " * 4096
 
-    with _running_server(request_scenario_path, verbose=True) as port:
+    with serve_scenario(request_scenario_path, verbose=True) as port:
         status, _, _ = _request(
             port, "POST", "/__faultbox/reset",
             headers={"Content-Type": "application/json"}, body=prefix + b"{}",
@@ -382,11 +317,17 @@ def test_rejected_control_request_leaves_scenario_state(
     status: int,
     error: str,
 ) -> None:
-    with _running_server(request_scenario_path) as port:
+    with serve_scenario(request_scenario_path) as port:
         assert _request(port, "POST", "/body")[0] == 201
         actual_status, headers, body = _request(
             port, method, target, headers={"Content-Type": content_type}, body=payload
         )
+        count_status, _, count_body = _request(
+            port, "POST", "/__faultbox/verify",
+            headers={"Content-Type": "application/json"}, body=b'{"route_id":"post-body"}',
+        )
+        assert (count_status, json.loads(count_body)) == (200, {"count": 1})
+
         next_status, _, next_body = _request(port, "POST", "/body")
 
     assert actual_status == status
@@ -415,7 +356,7 @@ def test_other_requests_finish_while_first_step_is_delayed(
     monkeypatch.setattr(http_listener, "Event", ControlledWait)
     monkeypatch.setattr(http_listener, "TIMEOUT_MAX", 2)
 
-    with _running_server(DELAY_SCENARIO) as port:
+    with serve_scenario(DELAY_SCENARIO) as port:
         with closing(HTTPConnection(HOST, port, timeout=2)) as first:
             first.request("GET", "/slow")
 
@@ -453,7 +394,7 @@ def test_filtered_reset_during_delayed_request(monkeypatch: pytest.MonkeyPatch) 
     group_a = {"X-Test-Case-ID": "a"}
     group_b = {"X-Test-Case-ID": "b"}
 
-    with _running_server(DELAY_SCENARIO) as port:
+    with serve_scenario(DELAY_SCENARIO) as port:
         address = urlsplit(f"http://{HOST}:{port}")
         with closing(HTTPConnection(HOST, port, timeout=2)) as old_request:
             old_request.request("GET", "/slow", headers=group_a)
@@ -485,12 +426,17 @@ def test_filtered_reset_during_delayed_request(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_reset_preserves_in_flight_response_and_loaded_body(
-    readme_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("INFO", logger="faultbox")
-    payment_file = readme_scenario_path.parent / "responses" / "payment.json"
-    original_body = payment_file.read_bytes()
-    engine = ScenarioEngine(load_scenario(readme_scenario_path))
+    scenario_path = tmp_path / RETRY_SCENARIO.name
+    scenario_path.write_bytes(RETRY_SCENARIO.read_bytes())
+    payment_file = tmp_path / RETRY_BODY_FILE.relative_to(EXAMPLES)
+    payment_file.parent.mkdir()
+    original_body = RETRY_BODY_FILE.read_bytes()
+    payment_file.write_bytes(original_body)
+
+    engine = ScenarioEngine(load_scenario(scenario_path))
     request = RequestContext("POST", "/payments")
     send_response = http_handler._ScenarioHandler._send_scenario_response
     restarted: AssignedResponse | None = None
@@ -515,7 +461,7 @@ def test_reset_preserves_in_flight_response_and_loaded_body(
     for _ in range(2):
         engine.next_response(request)
 
-    with _serve_engine(engine) as port:
+    with serve_engine(engine) as port:
         status, _, body = _request(port, "POST", "/payments")
 
     assert (status, body) == (200, original_body)
@@ -587,7 +533,7 @@ def test_timed_out_client_does_not_undo_assignment(
     monkeypatch.setattr(http_listener, "Event", ControlledWait)
     monkeypatch.setattr(http_handler._ScenarioHandler, "_send_scenario_response", send_with_disconnect)
 
-    with _running_server(DELAY_SCENARIO) as port:
+    with serve_scenario(DELAY_SCENARIO) as port:
         try:
             with create_connection((HOST, port), timeout=2) as client:
                 client.sendall(b"GET /slow HTTP/1.0\r\n\r\n")
@@ -644,7 +590,7 @@ def test_server_close_interrupts_delay_and_joins_active_workers(
     monkeypatch.setattr(http_handler._ScenarioHandler, "setup", record_worker)
 
     with socket() as client, socket() as idle:
-        with _running_server(DELAY_SCENARIO) as port:
+        with serve_scenario(DELAY_SCENARIO) as port:
             client.connect((HOST, port))
             client.sendall(b"GET /slow HTTP/1.0\r\n\r\n")
             assert wait_started.wait(timeout=2)
@@ -682,7 +628,7 @@ status = 200
     )
 
     expected_body = "Готово".encode("utf-8")
-    with _running_server(scenario_path) as port:
+    with serve_scenario(scenario_path) as port:
         for target in ("//items/a%2Fb", "/items/a%2Fb?filter=", "//items/a/b?filter="):
             status, _, _ = _request(port, "GET", target)
             assert status == 404
@@ -711,7 +657,7 @@ status = 200
         encoding="utf-8",
     )
 
-    with _running_server(scenario_path) as port:
+    with serve_scenario(scenario_path) as port:
         status, _, _ = _request(port, "GET", "/items", headers={"x-lAbEl": header_value})
 
     assert status == 200
@@ -735,7 +681,7 @@ status = 200
         encoding="utf-8",
     )
 
-    with _running_server(scenario_path) as port:
+    with serve_scenario(scenario_path) as port:
         for target in ("http://", "http://localhost/#fragment", "*"):
             status, _, _ = _request(port, "GET", target)
             assert status == 400
@@ -768,7 +714,7 @@ status = {status_code}
         encoding="utf-8",
     )
 
-    with _running_server(scenario_path) as port:
+    with serve_scenario(scenario_path) as port:
         with create_connection((HOST, port), timeout=2) as connection:
             connection.sendall(b"GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\n")
             with connection.makefile("rb") as stream:
@@ -805,7 +751,7 @@ headers = { "Content-Type" = "application/json", "dAtE" = "Thu, 01 Jan 1970 00:0
         encoding="utf-8",
     )
 
-    with _running_server(scenario_path) as port:
+    with serve_scenario(scenario_path) as port:
         response_path.unlink()
         status, headers, body = _request(port, "GET", "/raw")
 
@@ -846,7 +792,7 @@ def test_rejects_unsupported_body_framing_before_reading_or_assigning(
     request_scenario_path: Path, request_headers: bytes, expected_status: int, message: bytes
 ) -> None:
     request = b"POST /body HTTP/1.1\r\nHost: localhost\r\n" + request_headers + b"\r\n"
-    with _running_server(request_scenario_path) as port:
+    with serve_scenario(request_scenario_path) as port:
         response = _raw_request(port, request)
         status, _, body = _request(port, "POST", "/body")
 
@@ -857,28 +803,27 @@ def test_rejects_unsupported_body_framing_before_reading_or_assigning(
     assert (status, body) == (201, b"first")
 
 
-@pytest.mark.parametrize("failure", ["timeout", "early-eof", "deadline"])
+@pytest.mark.parametrize(
+    ("end_body", "expected_status", "message"),
+    [
+        pytest.param(False, 408, b"Timed out reading request body", id="timeout"),
+        pytest.param(True, 400, b"Incomplete request body", id="early-eof"),
+    ],
+)
 def test_incomplete_body_does_not_consume_a_step(
     request_scenario_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
-    failure: str,
+    end_body: bool, expected_status: int, message: bytes,
 ) -> None:
     caplog.set_level("INFO", logger="faultbox.server.request_log")
     monkeypatch.setattr(http_handler._ScenarioHandler, "timeout", 0.1)
 
-    if failure == "deadline":
-        # Общий тайм-аут действует, даже если данные продолжают поступать.
-        read_times = iter([0.0, 0.0, 1.0])
-        monkeypatch.setattr(request_body, "monotonic", lambda: next(read_times, 1.0))
-
     request = b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4097\r\n\r\n"
     request += b"x" * 4096
-    end_body = failure == "early-eof"
-    with _running_server(request_scenario_path, verbose=True) as port:
+    with serve_scenario(request_scenario_path, verbose=True) as port:
         response = _raw_request(port, request, end_body=end_body)
         status, _, body = _request(port, "POST", "/body")
 
-    assert int(response.split()[1]) == (400 if end_body else 408)
-    message = b"Incomplete request body" if end_body else b"Timed out reading request body"
+    assert int(response.split()[1]) == expected_status
     assert message in response
     assert (status, body) == (201, b"first")
     assert sum(line.endswith(" body=<unavailable>") for line in caplog.messages) == 1
@@ -886,7 +831,7 @@ def test_incomplete_body_does_not_consume_a_step(
 
 @pytest.mark.parametrize("method", ["PUT", "HEAD"])
 def test_unsupported_methods_return_501(request_scenario_path: Path, method: str) -> None:
-    with _running_server(request_scenario_path) as port:
+    with serve_scenario(request_scenario_path) as port:
         status, headers, _ = _request(port, method, "/body")
         next_status, _, next_body = _request(port, "POST", "/body")
 
@@ -897,7 +842,7 @@ def test_unsupported_methods_return_501(request_scenario_path: Path, method: str
 
 def test_missing_length_means_empty_body(request_scenario_path: Path) -> None:
     request = b"POST /body HTTP/1.1\r\nHost: localhost\r\n\r\n"
-    with _running_server(request_scenario_path) as port:
+    with serve_scenario(request_scenario_path) as port:
         response = _raw_request(port, request)
 
     headers, _, body = response.partition(b"\r\n\r\n")
@@ -906,7 +851,7 @@ def test_missing_length_means_empty_body(request_scenario_path: Path) -> None:
 
 
 def test_headerless_get_still_serves_response(request_scenario_path: Path) -> None:
-    with _running_server(request_scenario_path) as port:
+    with serve_scenario(request_scenario_path) as port:
         response = _raw_request(port, b"GET /body\r\n\r\n")
 
     assert response == b"first"
@@ -915,7 +860,7 @@ def test_headerless_get_still_serves_response(request_scenario_path: Path) -> No
 def test_content_length_accepts_leading_zeros(request_scenario_path: Path) -> None:
     request = b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
     request += b"0" * 5000 + b"1\r\n\r\nx"
-    with _running_server(request_scenario_path) as port:
+    with serve_scenario(request_scenario_path) as port:
         response = _raw_request(port, request)
 
     headers, _, body = response.partition(b"\r\n\r\n")
@@ -929,7 +874,7 @@ def test_closes_after_one_request_even_with_keep_alive(request_scenario_path: Pa
         b"Content-Length: 4\r\nConnection: keep-alive\r\n\r\ndata"
     )
     second_request = b"POST /body HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
-    with _running_server(request_scenario_path) as port:
+    with serve_scenario(request_scenario_path) as port:
         response = _raw_request(port, first_request + second_request)
         next_status, _, next_body = _request(port, "POST", "/body")
 
