@@ -30,6 +30,8 @@ Faultbox – учебная утилита на Python, которая имит�
 
 Сохраните пример как `scenario.toml`. Рядом создайте каталог `responses` и сохраните в нём JSON из примера под именем `payment.json`. После установки пакета выполните `faultbox check scenario.toml`, затем `faultbox run scenario.toml`.
 
+<!-- faultbox-example: scenario.toml -->
+
 ```toml
 [[routes]]
 id = "payments"
@@ -79,6 +81,8 @@ body = "Unsupported role or missing X-Client header"
 ```
 
 Файл `responses/payment.json`:
+
+<!-- faultbox-example: responses/payment.json -->
 
 ```json
 {"payment_id":"payment-001","status":"accepted"}
@@ -484,10 +488,11 @@ Pop-Location
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-Тесты CLI проверяют справку, проверку сценария, запуск сервера, сброс
-состояния и подсчёт обращений. HTTP-тесты отправляют запросы к локальному
-серверу и проверяют ответы, в том числе на примере из README. GitHub Actions
-запускает pytest и mypy на Python 3.11 при открытии и обновлении pull request.
+Тесты CLI проверяют команды, в том числе `check` на примере из README.
+HTTP-тесты отправляют запросы к локальному серверу и проверяют его ответы.
+Тесты демо-клиента находятся в `tests/test_demo_client.py`. GitHub Actions
+запускает pytest и mypy на Python 3.11 в Linux и Windows при открытии и
+обновлении pull request.
 
 На Linux и macOS используйте `python3` для создания окружения, а затем `.venv/bin/python` и `.venv/bin/faultbox` для запуска инструментов.
 

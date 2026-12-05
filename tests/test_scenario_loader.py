@@ -156,28 +156,24 @@ def test_load_rejects_an_absolute_body_file_path(tmp_path: Path) -> None:
     )
 
 
-def test_load_reports_invalid_toml(tmp_path: Path) -> None:
-    scenario_path = tmp_path / "broken.toml"
-    scenario_path.write_text("[[routes]", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("content", "diagnostic"),
+    [
+        pytest.param(b"[[routes]", "invalid TOML", id="malformed-toml"),
+        pytest.param(b"routes = " + b"[" * 2000, "invalid TOML", id="excessive-nesting"),
+        pytest.param(b"\xff", "scenario must be UTF-8", id="invalid-utf8"),
+    ],
+)
+def test_load_reports_invalid_scenario_file(
+    tmp_path: Path, content: bytes, diagnostic: str
+) -> None:
+    scenario_path = tmp_path / "scenario.toml"
+    scenario_path.write_bytes(content)
 
-    with pytest.raises(ScenarioError, match=r"broken\.toml: invalid TOML"):
+    with pytest.raises(ScenarioError) as error:
         load_scenario(scenario_path)
 
-
-def test_load_reports_excessive_nesting(tmp_path: Path) -> None:
-    scenario_path = tmp_path / "deep.toml"
-    scenario_path.write_text("routes = " + "[" * 2000, encoding="utf-8")
-
-    with pytest.raises(ScenarioError, match=r"deep\.toml: invalid TOML"):
-        load_scenario(scenario_path)
-
-
-def test_load_reports_invalid_utf8(tmp_path: Path) -> None:
-    scenario_path = tmp_path / "invalid-utf8.toml"
-    scenario_path.write_bytes(b"\xff")
-
-    with pytest.raises(ScenarioError, match=r"invalid-utf8\.toml: scenario must be UTF-8"):
-        load_scenario(scenario_path)
+    assert str(error.value).startswith(f"{scenario_path}: {diagnostic}")
 
 
 def test_load_reports_missing_file(tmp_path: Path) -> None:

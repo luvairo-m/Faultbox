@@ -1,0 +1,30 @@
+[[routes]]
+id = "users-admin"
+method = "GET"
+path = "/users"
+match = { headers = { "X-Client" = "backend" }, query = { role = "admin" } }
+
+[[routes.steps]]
+status = 200
+body = '{"role":"admin","permissions":["read","write"]}'
+headers = { "Content-Type" = "application/json" }
+
+[[routes]]
+id = "users-guest"
+method = "GET"
+path = "/users"
+match = { query = { role = "guest" } }
+
+[[routes.steps]]
+status = 200
+body = '{"role":"guest","permissions":["read"]}'
+headers = { "Content-Type" = "application/json" }
+
+[[routes]]
+id = "users-fallback"
+method = "GET"
+path = "/users"
+
+[[routes.steps]]
+status = 400
+body = "Unsupported role or missing X-Client header"
