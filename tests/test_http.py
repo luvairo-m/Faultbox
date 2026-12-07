@@ -829,7 +829,38 @@ def test_incomplete_body_does_not_consume_a_step(
     assert sum(line.endswith(" body=<unavailable>") for line in caplog.messages) == 1
 
 
-@pytest.mark.parametrize("method", ["PUT", "HEAD"])
+@pytest.mark.parametrize(
+    ("method", "request_body_bytes"),
+    [("PUT", b'{"name":"updated"}'), ("PATCH", b'{"name":"updated"}'), ("DELETE", None)],
+    ids=["put", "patch", "delete"],
+)
+def test_configured_http_method_serves_scenario_response(
+    tmp_path: Path, method: str, request_body_bytes: bytes | None
+) -> None:
+    scenario_path = tmp_path / "scenario.toml"
+    scenario_path.write_text(
+        f"""\
+[[routes]]
+id = "items"
+method = "{method}"
+path = "/items/42"
+
+[[routes.steps]]
+status = 202
+body = "Accepted by the scenario"
+""",
+        encoding="utf-8",
+    )
+
+    with serve_scenario(scenario_path) as port:
+        wrong_method_status, _, _ = _request(port, "GET", "/items/42")
+        status, _, body = _request(port, method, "/items/42", body=request_body_bytes)
+
+    assert wrong_method_status == 404
+    assert (status, body) == (202, b"Accepted by the scenario")
+
+
+@pytest.mark.parametrize("method", ["OPTIONS", "HEAD"])
 def test_unsupported_methods_return_501(request_scenario_path: Path, method: str) -> None:
     with serve_scenario(request_scenario_path) as port:
         status, headers, _ = _request(port, method, "/body")

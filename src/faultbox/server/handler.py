@@ -83,6 +83,9 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
 
     do_GET = _handle_request
     do_POST = _handle_request
+    do_PUT = _handle_request
+    do_PATCH = _handle_request
+    do_DELETE = _handle_request
 
     @contextmanager
     def _log_response_write(

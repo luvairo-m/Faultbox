@@ -7,8 +7,8 @@ from typing import Literal
 DEFAULT_DELAY_MS = 0
 DEFAULT_REPEAT = 1
 
-HttpMethod = Literal["GET", "POST"]
-SUPPORTED_METHODS: tuple[HttpMethod, ...] = ("GET", "POST")
+HttpMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
+SUPPORTED_METHODS: tuple[HttpMethod, ...] = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 
 @dataclass
