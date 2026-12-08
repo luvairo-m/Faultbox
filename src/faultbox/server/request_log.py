@@ -33,9 +33,7 @@ def log_request_event(
 
     if response is None:
         category = "admin" if path.startswith(CONTROL_PREFIX) else "scenario"
-        logger.info(
-            "%s %s method=%s path=%r status=%s", category, event, method, path, status
-        )
+        logger.info("%s %s method=%s path=%r status=%s", category, event, method, path, status)
         return
 
     logger.info(
@@ -58,7 +56,9 @@ def log_request_details(
         (name, "[redacted]" if name.lower() in SENSITIVE_HEADERS else value)
         for name, value in headers
     ]
+
     body = "<unavailable>" if preview is None else _format_body(preview)
+
     logger.info(
         "request verbose method=%s path=%r headers=%r query=%r body=%s",
         method, path, visible_headers, query, body,

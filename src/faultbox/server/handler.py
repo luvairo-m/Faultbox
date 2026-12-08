@@ -57,6 +57,7 @@ class _ScenarioHandler(BaseHTTPRequestHandler):
             return
 
         self._request_path = path
+
         is_control = path.startswith(CONTROL_PREFIX)
         query = parse_qs(query_string, keep_blank_values=True)
 

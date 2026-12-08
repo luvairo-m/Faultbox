@@ -56,6 +56,7 @@ class ScenarioEngine:
         with self._state_lock:
             route_states = self._states_by_test_case.setdefault(test_case_id, {})
             state = route_states.get(route.id)
+
             if state is None:
                 state = _RouteState(self._generate_numbered_responses(route.steps))
                 route_states[route.id] = state
@@ -66,6 +67,7 @@ class ScenarioEngine:
             assignment_number = state.assignment_count
 
         body = step.body
+
         assert body is not None, "ScenarioEngine requires loaded response bodies"
 
         return AssignedResponse(
@@ -95,6 +97,7 @@ class ScenarioEngine:
 
             group = _normalize_test_case_id(test_case_id)
             state = self._states_by_test_case.get(group, {}).get(route_id)
+
             return 0 if state is None else state.assignment_count
 
     def reset(self, test_case_id: str | None = None) -> None:

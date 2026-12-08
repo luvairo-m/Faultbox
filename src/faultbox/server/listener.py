@@ -17,13 +17,13 @@ from faultbox.server.handler import _ScenarioHandler
 class _LocalHTTPServer(ThreadingHTTPServer):
     server_address: tuple[str, int]
     allow_reuse_address = sys.platform != "win32"
-    daemon_threads = False
+    daemon_threads = False # Потоки сервера делаем foreground, чтобы процесс Python не завершился без них.
     block_on_close = True
 
     def __init__(self, host: str, port: int, engine: ScenarioEngine, *, verbose: bool) -> None:
         self.engine = engine
         self.verbose = verbose
-        self._stopping = Event()
+        self._stopping = Event() # Сигнал остановки сервера. Также используем его для поддержки timeout у сценария.
         self._interrupt_requested = False
         self._connections: set[socket] = set()
         self._connections_lock = Lock()
@@ -53,13 +53,13 @@ class _LocalHTTPServer(ThreadingHTTPServer):
             raise KeyboardInterrupt
 
     def delay_interrupted(self, delay_ms: int) -> bool:
-        # Задержка из TOML может превышать предел тайм-аута Event.wait.
         while delay_ms > 0:
             interval_ms = min(delay_ms, int(TIMEOUT_MAX) * 1000)
 
             if self._stopping.wait(interval_ms / 1000):
                 return True
 
+            # Задержка из TOML может превышать предел тайм-аута Event.wait.
             delay_ms -= interval_ms
 
         return False

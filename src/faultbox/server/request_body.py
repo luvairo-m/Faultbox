@@ -43,9 +43,11 @@ def read_request_body(
 
 def get_request_body_length(headers: Message | Mapping[str, str]) -> int:
     """Проверить заголовки тела и вернуть его длину в байтах."""
+
     # У запроса без версии HTTP заголовки могут быть обычным словарём.
     lengths = [value for name, value in headers.items() if name.lower() == "content-length"]
 
+    # Не поддерживаем получение запроса по частям.
     if "Transfer-Encoding" in headers:
         if lengths:
             raise RequestBodyError(
